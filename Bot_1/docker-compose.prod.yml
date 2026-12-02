@@ -1,0 +1,88 @@
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: bot1_redis_prod
+    restart: unless-stopped
+    command:
+      [
+        "redis-server",
+        "--appendonly",
+        "yes",
+        "--save",
+        "60",
+        "1",
+        "--maxmemory-policy",
+        "noeviction",
+      ]
+    volumes:
+      - bot1_prod_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - bot1_prod_net
+
+  engine:
+    build:
+      context: ./Engine
+      dockerfile: Dockerfile
+    container_name: bot1_engine_prod
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+    env_file:
+      - ./Engine/.env
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - ENGINE_HOST=0.0.0.0
+      - ENGINE_PORT=8001
+    ports:
+      - "127.0.0.1:8001:8001"
+    volumes:
+      - ./Engine/.env:/app/.env:ro
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/api/v1/health', timeout=4)",
+        ]
+      interval: 20s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    networks:
+      - bot1_prod_net
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: bot1_caddy_prod
+    restart: unless-stopped
+    depends_on:
+      engine:
+        condition: service_healthy
+    env_file:
+      - ./Engine/.env
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - bot1_caddy_data:/data
+      - bot1_caddy_config:/config
+    networks:
+      - bot1_prod_net
+
+volumes:
+  bot1_prod_redis_data:
+  bot1_caddy_data:
+  bot1_caddy_config:
+
+networks:
+  bot1_prod_net:
+    driver: bridge

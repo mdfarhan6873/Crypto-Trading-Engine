@@ -1,0 +1,1480 @@
+"""Integration tests for Live Delta Exchange reconciler, sliding grid, FastAPI routes & resilience."""
+
+from datetime import datetime, timezone
+from decimal import Decimal
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.adapters.delta_rest import DeltaRestAdapter
+from app.core.orchestrator import BotOrchestrator
+from app.core.reconciler import bot_order_prefix, build_client_order_id, reconcile_bot_with_exchange
+from app.db.client import RedisManager
+from app.db.repositories import TradingRepository
+from app.main import app
+from app.models.domain import (
+    BotDocument,
+    BotStatus,
+    EnvironmentProfile,
+    MarketQuote,
+    ProductSpec,
+    SafeguardsConfig,
+    StrategyConfig,
+)
+from tests.fake_delta_exchange import FakeDeltaExchangeAdapter
+
+
+async def _push_quote(orch: BotOrchestrator, adapter: FakeDeltaExchangeAdapter, quote: MarketQuote) -> None:
+    """Simulate a real Delta Exchange WS tick + matching-engine fill stream on INDIA_MAINNET."""
+    for fill in adapter.update_market_quote(quote):
+        await orch._process_exchange_fill(EnvironmentProfile.INDIA_MAINNET, fill)
+    await orch.handle_market_quote(quote, source_env=EnvironmentProfile.INDIA_MAINNET)
+
+
+@pytest.mark.asyncio
+async def test_paper_exchange_single_position_add_subtract_and_reconcile():
+    adapter = FakeDeltaExchangeAdapter(initial_wallet_inr=Decimal("300000"))
+    prod = adapter.products[27]
+    repo = TradingRepository(redis=None)
+
+    await adapter.set_leverage(27, 1)
+    q0 = MarketQuote(symbol="BTCUSD", ltp=Decimal("90000"), mark_price=Decimal("90000"), best_bid=Decimal("89995"), best_ask=Decimal("90000"))
+    adapter.update_market_quote(q0)
+
+    bot = BotDocument(
+        bot_id="bot_live01",
+        name="Live BTC",
+        environment=EnvironmentProfile.INDIA_MAINNET,
+        symbol="BTCUSD",
+        product_id=27,
+        initial_start_ltp_usd=Decimal("90000"),
+        center_point_usd=Decimal("90000"),
+        strategy_config=StrategyConfig(
+            buy_dip_pct=Decimal("0.01"),
+            sell_profit_pct=Decimal("0.01"),
+            order_size_value=Decimal("2"),
+            leverage=1,
+            safeguards=SafeguardsConfig(min_seconds_between_buys=0),
+        ),
+    )
+    await repo.save_bot(bot)
+
+    # Place resting buy at 89100 and dip market to 89100
+    coid = build_client_order_id("bot_live01", 1, "buy")
+    await adapter.place_order(27, 2, "buy", Decimal("89100"), coid, post_only=True)
+    fills1 = adapter.update_market_quote(
+        MarketQuote(symbol="BTCUSD", ltp=Decimal("89100"), mark_price=Decimal("89100"), best_bid=Decimal("89095"), best_ask=Decimal("89100"))
+    )
+    assert len(fills1) == 1
+    pos = await adapter.get_position(27)
+    assert pos is not None and pos["size"] == 2
+
+    # Reconciler picks up fill & places paired reduce_only sell; restarting twice is idempotent
+    r1 = await reconcile_bot_with_exchange(bot, repo, adapter, prod, run_startup_catchup=False)
+    r2 = await reconcile_bot_with_exchange(bot, repo, adapter, prod, run_startup_catchup=False)
+    assert r1["missed_fills_applied"] == 1
+    assert r1["restored_sells"] == 1
+    assert r2["missed_fills_applied"] == 0  # idempotent on second run!
+
+
+def test_fastapi_diagnostics_and_bot_lifecycle(monkeypatch):
+    """Verify FastAPI Live control plane, diagnostics JSON & multi-coin Live bots."""
+    async def noop_connect(self):
+        self.connected = False
+        self.last_error = "Isolated unit test mode"
+
+    async def noop_ws_start(self):
+        return None
+
+    async def fake_products(self):
+        return []
+
+    monkeypatch.setattr(RedisManager, "connect", noop_connect)
+    monkeypatch.setattr("app.adapters.delta_ws.DeltaWebSocketManager.start", noop_ws_start)
+    monkeypatch.setattr("app.adapters.delta_rest.DeltaRestAdapter.get_products", fake_products)
+
+    with TestClient(app) as client:
+        mock_adapter = FakeDeltaExchangeAdapter(initial_wallet_inr=Decimal("300000"))
+        mock_adapter.update_market_quote(MarketQuote(symbol="BTCUSD", ltp=Decimal("90000"), mark_price=Decimal("90000"), best_bid=Decimal("89995"), best_ask=Decimal("90000")))
+        app.state.orchestrator.rest_adapters[EnvironmentProfile.INDIA_MAINNET] = mock_adapter
+
+        health = client.get("/api/v1/health")
+        assert health.status_code == 200
+        assert health.json()["environment"] == "INDIA_MAINNET"
+        assert "redis" in health.json()
+
+        diag = client.get("/api/v1/system/diagnostics")
+        assert diag.status_code == 200
+        assert "delta_exchange" in diag.json()
+        assert "redis" in diag.json()
+
+        sim = client.post(
+            "/api/v1/bots/simulate-dip-ladder",
+            json={"symbol": "BTCUSD", "start_price_usd": "90000", "wallet_inr": "200000"},
+        )
+        assert sim.status_code == 200
+        assert sim.json()["max_steps_affordable"] > 0
+
+        # Non-live environments are strictly rejected
+        bad_env = client.post(
+            "/api/v1/bots",
+            json={
+                "name": "Legacy Paper",
+                "symbol": "BTCUSD",
+                "environment": "PAPER_SIM",
+                "ltp_source": "MANUAL_START_LTP",
+                "manual_start_ltp_usd": "90000",
+            },
+        )
+        assert bad_env.status_code == 422
+
+        # Create multi-coin Live bots with different rules
+        b1 = client.post(
+            "/api/v1/bots",
+            json={
+                "name": "BTC Live",
+                "symbol": "BTCUSD",
+                "environment": "INDIA_MAINNET",
+                "ltp_source": "MANUAL_START_LTP",
+                "manual_start_ltp_usd": "90000",
+                "max_buy_price_usd": "105000",
+            },
+        )
+        assert b1.status_code == 200
+        bot_id = b1.json()["bot"]["bot_id"]
+
+        b2 = client.post(
+            "/api/v1/bots",
+            json={
+                "name": "ETH Live",
+                "symbol": "ETHUSD",
+                "environment": "INDIA_MAINNET",
+                "ltp_source": "MANUAL_START_LTP",
+                "manual_start_ltp_usd": "3200",
+                "strategy_config": {"buy_dip_pct": "0.015", "sell_profit_pct": "0.02"},
+            },
+        )
+        assert b2.status_code == 200
+
+        lst = client.get("/api/v1/bots")
+        assert lst.status_code == 200
+        assert len(lst.json()["bots"]) >= 2
+
+        pause = client.post(f"/api/v1/bots/{bot_id}/pause")
+        assert pause.status_code == 200
+        assert pause.json()["bot"]["status"] == "PAUSED"
+
+        detail = client.get(f"/api/v1/bots/{bot_id}")
+        assert detail.status_code == 200
+        d_json = detail.json()
+        assert "exchange_open_orders" in d_json
+        assert "trades" in d_json
+        assert "pnl_ledger" in d_json
+
+        adj = client.post(
+            f"/api/v1/bots/{bot_id}/adjust-params",
+            json={"buy_dip_pct": "0.01", "sell_profit_pct": "0.012", "leverage": 3},
+        )
+        assert adj.status_code == 200
+        assert adj.json()["bot"]["strategy_config"]["leverage"] == 3
+
+        acct = client.get("/api/v1/account/overview?environment=INDIA_MAINNET")
+        assert acct.status_code == 200
+        assert "wallet" in acct.json()
+        assert "holdings" in acct.json()
+
+        # Stop Bot (alias /stop and /cancel)
+        stopped = client.post(f"/api/v1/bots/{bot_id}/stop")
+        assert stopped.status_code == 200
+        assert stopped.json()["bot"]["status"] == "STOPPED"
+
+        # Delete Bot cleanly removes bot and lots/orders
+        deleted = client.delete(f"/api/v1/bots/{bot_id}")
+        assert deleted.status_code == 200
+        assert deleted.json()["deleted"] is True
+        missing = client.get(f"/api/v1/bots/{bot_id}")
+        assert missing.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_immediate_fill_no_deadlock_and_unique_prefixes():
+    """Verify full Live tick -> immediate buy fill -> resting TP sell -> profit sell unwinds to 0 with no deadlock."""
+    assert bot_order_prefix("bot_btcusd_aaa111") != bot_order_prefix("bot_btcusd_bbb222")
+
+    redis = RedisManager(url="")
+    repo = TradingRepository(redis=redis)
+    orch = BotOrchestrator(redis=redis, repo=repo)
+    orch.has_leader_lock = True
+    adapter = FakeDeltaExchangeAdapter(initial_wallet_inr=Decimal("300000"))
+    orch.rest_adapters[EnvironmentProfile.INDIA_MAINNET] = adapter  # type: ignore[assignment]
+
+    bot = BotDocument(
+        bot_id="bot_btcusd_e2e001",
+        name="E2E BTC Live",
+        environment=EnvironmentProfile.INDIA_MAINNET,
+        symbol="BTCUSD",
+        product_id=27,
+        initial_start_ltp_usd=Decimal("90000"),
+        center_point_usd=Decimal("90000"),
+        strategy_config=StrategyConfig(
+            strategy_mode="RECORDED_POINT_GRID",
+            exit_mode="FIXED_LIMIT_BOOK",
+            buy_dip_pct=Decimal("0.01"),
+            sell_profit_pct=Decimal("0.01"),
+            tp_mode="STRICT_GROSS_PCT",
+            order_size_value=Decimal("2"),
+            leverage=1,
+            grid_window_size=1,
+            safeguards=SafeguardsConfig(min_seconds_between_buys=0, max_entry_spread_pct=Decimal("0.05")),
+        ),
+    )
+    await repo.save_bot(bot)
+
+    # Tick 1: Market dips straight to 89100 -> immediate crossing buy fill (must NOT deadlock!)
+    await _push_quote(
+        orch,
+        adapter,
+        MarketQuote(
+            symbol="BTCUSD",
+            ltp=Decimal("89100"),
+            mark_price=Decimal("89100"),
+            best_bid=Decimal("89099"),
+            best_ask=Decimal("89100"),
+        ),
+    )
+    after_buy = await repo.get_bot("bot_btcusd_e2e001")
+    assert after_buy is not None
+    assert after_buy.exchange_net_position.net_contracts == 2
+    assert after_buy.status == BotStatus.HOLDING_ACTIVE
+    assert after_buy.active_sell_orders and after_buy.active_sell_orders[0].exchange_order_id
+
+    # Tick 2: Market rebounds to 90100 -> resting reduce_only sell @ 90000 fills, NetContracts -> 0 (ARMED_FLAT)
+    await _push_quote(
+        orch,
+        adapter,
+        MarketQuote(
+            symbol="BTCUSD",
+            ltp=Decimal("90100"),
+            mark_price=Decimal("90100"),
+            best_bid=Decimal("90100"),
+            best_ask=Decimal("90101"),
+        ),
+    )
+    after_sell = await repo.get_bot("bot_btcusd_e2e001")
+    assert after_sell is not None
+    assert after_sell.exchange_net_position.net_contracts == 0
+    assert after_sell.status == BotStatus.ARMED_FLAT
+    assert after_sell.stats_inr.net_realized_pnl_inr > Decimal("0")
+
+
+@pytest.mark.asyncio
+async def test_reconcile_adopts_preexisting_20_lots_and_delta_wallet_usd_fallback():
+    adapter = FakeDeltaExchangeAdapter(initial_wallet_inr=Decimal("300000"))
+    prod = adapter.products[27]
+    repo = TradingRepository(redis=None)
+    # Pre-existing manual exchange holding of 20 contracts @ $58,000 before bot even starts
+    adapter.positions[27] = {
+        "size": 20,
+        "entry_price": Decimal("58000"),
+        "margin_inr": Decimal("98600"),
+    }
+    q0 = MarketQuote(
+        symbol="BTCUSD",
+        ltp=Decimal("59000"),
+        mark_price=Decimal("59000"),
+        best_bid=Decimal("58999.5"),
+        best_ask=Decimal("59000"),
+    )
+    adapter.update_market_quote(q0)
+
+    bot = BotDocument(
+        bot_id="bot_adopt20",
+        name="Adopt 20 Lots BTC",
+        environment=EnvironmentProfile.INDIA_MAINNET,
+        symbol="BTCUSD",
+        product_id=27,
+        initial_start_ltp_usd=Decimal("59000"),
+        center_point_usd=Decimal("59000"),
+        strategy_config=StrategyConfig(
+            buy_dip_pct=Decimal("0.01"),
+            sell_profit_pct=Decimal("0.01"),
+            order_size_value=Decimal("1"),
+            leverage=1,
+            allow_buy_above_lowest_open=True,
+        ),
+    )
+    await repo.save_bot(bot)
+
+    res = await reconcile_bot_with_exchange(bot, repo, adapter, prod, run_startup_catchup=False)
+    assert res["adopted_contracts"] == 20
+    assert bot.exchange_net_position.net_contracts == 20
+    assert bot.status == BotStatus.HOLDING_ACTIVE
+
+    lots = await repo.list_lots("bot_adopt20", only_open=True)
+    assert len(lots) == 20
+    assert res["restored_sells"] >= 1
+
+    # Verify DeltaRestAdapter wallet conversion prefers non-zero USD over empty INR row
+    rest = DeltaRestAdapter(rest_url="https://api.india.delta.exchange")
+
+    async def fake_request(method, path, params=None, body=None, private=False, use_cdn=False):
+        return [
+            {"asset_symbol": "INR", "available_balance": "0", "balance": "0"},
+            {"asset_symbol": "USD", "available_balance": "10", "balance": "100"},
+        ]
+
+    rest._request = fake_request  # type: ignore[method-assign]
+    avail, bal = await rest.get_wallet_balance_inr()
+    assert avail == Decimal("850")
+    assert bal == Decimal("8500")
+
+    # Verify change_margin converts INR -> USD cleanly when submitting to Delta REST
+    captured_margin = {}
+    async def fake_margin_req(method, path, params=None, body=None, private=False, use_cdn=False):
+        captured_margin.update(body or {})
+        return {"margin": body.get("delta_margin")}
+
+    rest._request = fake_margin_req  # type: ignore[method-assign]
+    await rest.change_margin(27, Decimal("850"))
+    await rest.close()
+    assert captured_margin["delta_margin"] == "10"
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_sliding_5x5_window_lifecycle():
+    """End-to-end 5x5 Sliding Window Grid: 5S/5B initial placement, B1 dip shift (drops S5, prepends prev_C S1), S1 jump shift (drops B5, prepends prev_C B1)."""
+    redis = RedisManager(url="")
+    repo = TradingRepository(redis=redis)
+    orch = BotOrchestrator(redis=redis, repo=repo)
+    orch.has_leader_lock = True
+
+    adapter = FakeDeltaExchangeAdapter(initial_wallet_inr=Decimal("600000"))
+    orch.rest_adapters[EnvironmentProfile.INDIA_MAINNET] = adapter  # type: ignore[assignment]
+    adapter.positions[27] = {
+        "size": 6,
+        "entry_price": Decimal("60000"),
+        "margin_inr": Decimal("30600"),
+    }
+    q0 = MarketQuote(
+        symbol="BTCUSD",
+        ltp=Decimal("60000"),
+        mark_price=Decimal("60000"),
+        best_bid=Decimal("59999"),
+        best_ask=Decimal("60000"),
+    )
+    adapter.update_market_quote(q0)
+
+    bot = BotDocument(
+        bot_id="bot_win5x5_e2e",
+        name="5x5 Window BTC",
+        environment=EnvironmentProfile.INDIA_MAINNET,
+        symbol="BTCUSD",
+        product_id=27,
+        initial_start_ltp_usd=Decimal("60000"),
+        center_point_usd=Decimal("60000"),
+        strategy_config=StrategyConfig(
+            strategy_mode="RECORDED_POINT_GRID",
+            buy_dip_pct=Decimal("0.01"),
+            sell_profit_pct=Decimal("0.01"),
+            tp_mode="STRICT_GROSS_PCT",
+            order_size_value=Decimal("1"),
+            leverage=1,
+            grid_window_size=5,
+            safeguards=SafeguardsConfig(min_seconds_between_buys=0, max_entry_spread_pct=Decimal("0.05")),
+        ),
+    )
+    await repo.save_bot(bot)
+
+    await reconcile_bot_with_exchange(bot, repo, adapter, adapter.products[27], run_startup_catchup=False)
+    await _push_quote(orch, adapter, q0)
+
+    oo0 = await adapter.get_open_orders(27)
+    sells0 = sorted([Decimal(str(o["limit_price"])) for o in oo0 if o["side"] == "sell"])
+    buys0 = sorted([Decimal(str(o["limit_price"])) for o in oo0 if o["side"] == "buy"], reverse=True)
+    assert sells0 == [Decimal("60600"), Decimal("61206"), Decimal("61818.5"), Decimal("62437"), Decimal("63061.5")]
+    assert buys0 == [Decimal("59400"), Decimal("58806"), Decimal("58217.5"), Decimal("57635"), Decimal("57058.5")]
+
+    # Price dips to B1 (59400) -> fills B1, shifts C=59400, cancels top S5 (63061.5), places S1 at prev_C (60000)
+    await _push_quote(
+        orch,
+        adapter,
+        MarketQuote(symbol="BTCUSD", ltp=Decimal("59400"), mark_price=Decimal("59400"), best_bid=Decimal("59399"), best_ask=Decimal("59400")),
+    )
+    after_buy = await repo.get_bot("bot_win5x5_e2e")
+    oo1 = await adapter.get_open_orders(27)
+    sells1 = sorted([Decimal(str(o["limit_price"])) for o in oo1 if o["side"] == "sell"])
+    buys1 = sorted([Decimal(str(o["limit_price"])) for o in oo1 if o["side"] == "buy"], reverse=True)
+    assert after_buy is not None
+    assert after_buy.center_point_usd == Decimal("59400")
+    assert after_buy.exchange_net_position.net_contracts == 7
+    assert sells1 == [Decimal("60000"), Decimal("60600"), Decimal("61206"), Decimal("61818.5"), Decimal("62437")]
+    assert len(buys1) == 5 and buys1[0] == Decimal("58806")
+
+    # Price rebounds to S1 (prev_C = 60000) -> fills S1 with profit, shifts C=60000, removes B5, adds B1 at prev_C (59400), replenishes S5 (63061.5)
+    await _push_quote(
+        orch,
+        adapter,
+        MarketQuote(symbol="BTCUSD", ltp=Decimal("60000"), mark_price=Decimal("60000"), best_bid=Decimal("60000"), best_ask=Decimal("60001")),
+    )
+    after_sell = await repo.get_bot("bot_win5x5_e2e")
+    oo2 = await adapter.get_open_orders(27)
+    sells2 = sorted([Decimal(str(o["limit_price"])) for o in oo2 if o["side"] == "sell"])
+    buys2 = sorted([Decimal(str(o["limit_price"])) for o in oo2 if o["side"] == "buy"], reverse=True)
+    assert after_sell is not None
+    assert after_sell.center_point_usd == Decimal("60000")
+    assert after_sell.exchange_net_position.net_contracts == 6
+    assert after_sell.stats_inr.net_realized_pnl_inr > Decimal("0")
+    assert sells2 == [Decimal("60600"), Decimal("61206"), Decimal("61818.5"), Decimal("62437"), Decimal("63061.5")]
+    assert buys2 == [Decimal("59400"), Decimal("58806"), Decimal("58217.5"), Decimal("57635"), Decimal("57058.5")]
+
+
+@pytest.mark.asyncio
+async def test_delta_open_orders_filters_product_ids_and_unblocks_eth_sells():
+    """Verify DeltaRestAdapter sends product_ids/states and local filter prevents other coins or pending stops from locking ETHUSD sells."""
+    from datetime import datetime, timezone
+    from app.adapters.delta_rest import DeltaRestAdapter
+    from app.core.grid_sync import sync_sliding_grid_with_exchange
+    from app.models.domain import LotStatus, PositionLot
+
+    rest = DeltaRestAdapter(rest_url="https://api.india.delta.exchange")
+    captured_params: dict[str, object] = {}
+
+    async def fake_req(method, path, params=None, body=None, private=False, use_cdn=False):
+        captured_params.update(params or {})
+        return [
+            {"id": "101", "product_id": 3136, "side": "buy", "state": "open", "size": 1},
+            {"id": "202", "product_id": 9999, "side": "sell", "state": "pending", "reduce_only": True, "size": 6303, "stop_price": "0.75"},
+        ]
+
+    rest._request = fake_req  # type: ignore[method-assign]
+    eth_orders = await rest.get_open_orders(product_id=3136)
+    await rest.close()
+
+    assert captured_params.get("product_ids") == "3136"
+    assert "product_id" not in captured_params
+    assert captured_params.get("states") == "open,pending"
+    assert len(eth_orders) == 1 and eth_orders[0]["id"] == "101"
+
+    # Now verify sync_sliding_grid_with_exchange ignores both foreign product_ids and pending conditional stop-loss on 3 held ETH lots
+    adapter = FakeDeltaExchangeAdapter(initial_wallet_inr=Decimal("100000"))
+    prod = adapter.products[3136]
+    repo = TradingRepository(redis=None)
+    adapter.positions[3136] = {"size": 3, "entry_price": Decimal("1712.92"), "margin_inr": Decimal("5150")}
+    q = MarketQuote(symbol="ETHUSD", ltp=Decimal("1714.95"), mark_price=Decimal("1714.95"), best_bid=Decimal("1714.80"), best_ask=Decimal("1714.95"))
+    adapter.update_market_quote(q)
+
+    bot = BotDocument(
+        bot_id="bot_eth_3lots",
+        name="ETH 3 Lots",
+        environment=EnvironmentProfile.INDIA_MAINNET,
+        symbol="ETHUSD",
+        product_id=3136,
+        initial_start_ltp_usd=Decimal("1714.95"),
+        center_point_usd=Decimal("1714.95"),
+        last_safeguard_reason="EXTERNAL_REDUCE_ONLY_ORDERS_LOCK_POSITION",
+        strategy_config=StrategyConfig(
+            strategy_mode="RECORDED_POINT_GRID",
+            buy_dip_pct=Decimal("0.0015"),
+            sell_profit_pct=Decimal("0.0015"),
+            tp_mode="STRICT_GROSS_PCT",
+            order_size_value=Decimal("1"),
+            leverage=1,
+            grid_window_size=5,
+        ),
+    )
+    await repo.save_bot(bot)
+    now = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    open_lots = [
+        PositionLot(
+            lot_id=f"lot_{i}",
+            bot_id=bot.bot_id,
+            environment=EnvironmentProfile.INDIA_MAINNET,
+            sequence_no=i,
+            symbol="ETHUSD",
+            product_id=3136,
+            contract_value=prod.contract_value,
+            center_before_entry_usd=Decimal("1714.95"),
+            entry_price_usd=Decimal("1712.92"),
+            contracts=1,
+            remaining_contracts=1,
+            target_sell_price_usd=Decimal("1717.55"),
+            status=LotStatus.OPEN_ACTIVE,
+            opened_at=now,
+        )
+        for i in (1, 2, 3)
+    ]
+
+    foreign_and_stop_orders = [
+        {"id": "ext_xai", "product_id": 8888, "side": "sell", "state": "open", "reduce_only": True, "size": 233, "unfilled_size": 233},
+        {"id": "eth_sl", "product_id": 3136, "side": "sell", "state": "pending", "reduce_only": True, "size": 3, "unfilled_size": 3, "stop_price": "1650"},
+    ]
+    res = await sync_sliding_grid_with_exchange(
+        bot=bot,
+        open_lots=open_lots,
+        repo=repo,
+        adapter=adapter,
+        product=prod,
+        quote=q,
+        book=None,
+        exchange_open_orders=foreign_and_stop_orders,
+        exch_long_qty=3,
+        wallet_avail_inr=Decimal("100000"),
+        now=now,
+    )
+    assert res["placed_sells"] == 3
+    assert len(bot.active_sell_orders) == 3
+    assert bot.last_safeguard_reason is None
+
+
+@pytest.mark.asyncio
+async def test_zero_extra_cancels_and_reconcile_waits_for_lagging_fill():
+    """
+    Verify:
+    1) Steady-state & fill-shift keep ALL resting middle order IDs untouched on exchange (only 1 tail cancel max).
+    2) fresh_wallet_cb is called at most ONCE per multi-rung buy placement cycle.
+    3) reconciler waits cleanly (no duplicate sell, no EXTERNAL_CLOSE_SYNCED) if S1 shows closed on Delta before /v2/fills indexes.
+    """
+    from datetime import datetime, timezone
+    from app.core.grid_sync import sync_sliding_grid_with_exchange
+    from app.models.domain import LotStatus, PositionLot
+
+    redis = RedisManager(url="")
+    repo = TradingRepository(redis=redis)
+    orch = BotOrchestrator(redis=redis, repo=repo)
+    orch.has_leader_lock = True
+
+    adapter = FakeDeltaExchangeAdapter(initial_wallet_inr=Decimal("600000"))
+    orch.rest_adapters[EnvironmentProfile.INDIA_MAINNET] = adapter  # type: ignore[assignment]
+    adapter.positions[3136] = {"size": 6, "entry_price": Decimal("1700"), "margin_inr": Decimal("10000")}
+    q0 = MarketQuote(
+        symbol="ETHUSD",
+        ltp=Decimal("1700"),
+        mark_price=Decimal("1700"),
+        best_bid=Decimal("1699.95"),
+        best_ask=Decimal("1700.00"),
+    )
+    adapter.update_market_quote(q0)
+    prod = adapter.products[3136]
+
+    bot = BotDocument(
+        bot_id="bot_eth_nocancel",
+        name="No Churn ETH",
+        environment=EnvironmentProfile.INDIA_MAINNET,
+        symbol="ETHUSD",
+        product_id=3136,
+        initial_start_ltp_usd=Decimal("1700"),
+        center_point_usd=Decimal("1700"),
+        strategy_config=StrategyConfig(
+            strategy_mode="RECORDED_POINT_GRID",
+            buy_dip_pct=Decimal("0.0015"),
+            sell_profit_pct=Decimal("0.0015"),
+            tp_mode="STRICT_GROSS_PCT",
+            order_size_value=Decimal("1"),
+            leverage=1,
+            grid_window_size=5,
+        ),
+    )
+    await repo.save_bot(bot)
+    now = datetime(2026, 12, 1, 14, 0, tzinfo=timezone.utc)
+    open_lots = [
+        PositionLot(
+            lot_id=f"lot_nc_{i}",
+            bot_id=bot.bot_id,
+            environment=EnvironmentProfile.INDIA_MAINNET,
+            sequence_no=i,
+            symbol="ETHUSD",
+            product_id=3136,
+            contract_value=prod.contract_value,
+            center_before_entry_usd=Decimal("1700"),
+            entry_price_usd=Decimal("1700"),
+            contracts=1,
+            remaining_contracts=1,
+            target_sell_price_usd=Decimal("1702.55"),
+            status=LotStatus.OPEN_ACTIVE,
+            opened_at=now,
+        )
+        for i in range(1, 7)
+    ]
+    for l in open_lots:
+        await repo.save_lot(l)
+
+    wallet_calls = 0
+
+    async def count_wallet() -> Decimal:
+        nonlocal wallet_calls
+        wallet_calls += 1
+        return Decimal("600000")
+
+    res0 = await sync_sliding_grid_with_exchange(
+        bot=bot,
+        open_lots=open_lots,
+        repo=repo,
+        adapter=adapter,
+        product=prod,
+        quote=q0,
+        book=None,
+        exchange_open_orders=[],
+        exch_long_qty=6,
+        wallet_avail_inr=Decimal("600000"),
+        now=now,
+        fresh_wallet_cb=count_wallet,
+    )
+    assert res0["placed_sells"] == 5 and res0["placed_buys"] == 5
+    assert wallet_calls == 1
+
+    orig_sell_oids = [s.exchange_order_id for s in bot.active_sell_orders]
+    orig_buy_oids = [b.exchange_order_id for b in bot.active_buy_orders]
+    b1_target = bot.active_buy_orders[0].target_price_usd
+
+    # Intermediate tick -> zero REST sync needed, 0 cancels
+    assert orch._grid_needs_exchange_sync(bot, open_lots, q0, True, False, Decimal("600000"), prod) is False
+    oo_idle = await adapter.get_open_orders(3136)
+    res_idle = await sync_sliding_grid_with_exchange(
+        bot=bot,
+        open_lots=open_lots,
+        repo=repo,
+        adapter=adapter,
+        product=prod,
+        quote=q0,
+        book=None,
+        exchange_open_orders=oo_idle,
+        exch_long_qty=6,
+        wallet_avail_inr=Decimal("600000"),
+        now=now,
+    )
+    assert res_idle["cancelled_orders"] == 0 and res_idle["placed_buys"] == 0 and res_idle["placed_sells"] == 0
+
+    # Price dips and fills B1 -> S1..S4 keep exact original OIDs, only S5 cancelled (1 total)
+    await repo.save_bot(bot)
+    await _push_quote(
+        orch,
+        adapter,
+        MarketQuote(
+            symbol="ETHUSD",
+            ltp=b1_target,
+            mark_price=b1_target,
+            best_bid=b1_target - Decimal("0.05"),
+            best_ask=b1_target,
+        ),
+    )
+    after_b1 = await repo.get_bot(bot.bot_id)
+    assert after_b1 is not None
+    assert [s.exchange_order_id for s in after_b1.active_sell_orders[1:]] == orig_sell_oids[:4]
+    assert [b.exchange_order_id for b in after_b1.active_buy_orders[:4]] == orig_buy_oids[1:]
+
+    # Simulate /v2/fills lag: S1 closed on Delta and position dropped 7 -> 6 before fills returned
+    from datetime import timedelta
+    from app.core.reconciler import _SETTLEMENT_WAIT_SINCE
+
+    s1_slot = after_b1.active_sell_orders[0]
+    assert s1_slot.exchange_order_id and s1_slot.client_order_id
+    adapter.open_orders[s1_slot.exchange_order_id].state = "closed"
+    adapter.open_orders[s1_slot.exchange_order_id].unfilled_size = 0
+    adapter.positions[3136]["size"] = 6
+    orig_fills_fn = adapter.get_fills
+    async def empty_fills(*args, **kwargs):
+        return []
+    adapter.get_fills = empty_fills  # type: ignore[method-assign]
+    rec = await reconcile_bot_with_exchange(after_b1, repo, adapter, prod, run_startup_catchup=False)
+    assert rec.get("status") == "waiting_fill_settlement"
+    assert rec["restored_sells"] == 0
+    assert rec["mismatch_detected"] is False
+
+    # After 4s grace window elapses, reconciler must NOT stay stuck forever (must converge 7 -> 6!)
+    coid_wait, ts_wait = _SETTLEMENT_WAIT_SINCE[after_b1.bot_id]
+    _SETTLEMENT_WAIT_SINCE[after_b1.bot_id] = (coid_wait, ts_wait - timedelta(seconds=5))
+    rec2 = await reconcile_bot_with_exchange(after_b1, repo, adapter, prod, run_startup_catchup=False)
+    adapter.get_fills = orig_fills_fn  # type: ignore[method-assign]
+    assert rec2["mismatch_detected"] is True
+    after_sync = await repo.get_bot(after_b1.bot_id)
+    assert after_sync is not None
+    assert after_sync.exchange_net_position.net_contracts == 6
+
+    # Also verify closed order is never double-counted even if REST returns numeric `id` different from WS `fill_id`
+    closed_b1_coid = after_b1.active_buy_orders[0].client_order_id or "c_closed"
+    from app.models.domain import OrderRecord, OrderSide
+    await repo.save_order(
+        OrderRecord(
+            client_order_id=closed_b1_coid,
+            exchange_order_id="oid_closed_99",
+            bot_id=after_b1.bot_id,
+            environment=EnvironmentProfile.INDIA_MAINNET,
+            symbol="ETHUSD",
+            product_id=3136,
+            side=OrderSide.BUY,
+            limit_price=Decimal("1695"),
+            size=1,
+            unfilled_size=0,
+            state="closed",
+        )
+    )
+    async def dup_id_fills(*args, **kwargs):
+        return [
+            {
+                "id": 999888777,
+                "order_id": "oid_closed_99",
+                "client_order_id": closed_b1_coid,
+                "side": "buy",
+                "size": 1,
+                "price": "1695",
+                "ts": datetime.now(timezone.utc).isoformat(),
+            }
+        ]
+    adapter.get_fills = dup_id_fills  # type: ignore[method-assign]
+    rec3 = await reconcile_bot_with_exchange(after_sync, repo, adapter, prod, run_startup_catchup=False)
+    adapter.get_fills = orig_fills_fn  # type: ignore[method-assign]
+    assert rec3["missed_fills_applied"] == 0
+
+
+@pytest.mark.asyncio
+async def test_ws_cancelled_no_reconcile_and_post_only_cancel_handling():
+    """
+    Verify:
+    1) WS orders channel state='cancelled'/'rejected' NEVER triggers reconcile_bot_with_exchange.
+    2) When best_ask <= B1 target_px on dip, grid_sync crosses cleanly (post_only=False) so B1 fills instead of post_only reject loops.
+    """
+    from datetime import datetime, timezone
+    from app.core.grid_sync import sync_sliding_grid_with_exchange
+    from app.models.domain import OrderRecord, OrderSide
+
+    redis = RedisManager(url="")
+    repo = TradingRepository(redis=redis)
+    orch = BotOrchestrator(redis=redis, repo=repo)
+    orch._running = True
+    orch.has_leader_lock = True
+
+    reconcile_calls = 0
+
+    async def spy_reconcile(bot_id: str) -> None:
+        nonlocal reconcile_calls
+        reconcile_calls += 1
+
+    orch._trigger_bot_reconcile = spy_reconcile  # type: ignore[method-assign]
+
+    bot = BotDocument(
+        bot_id="bot_ws_nocancel",
+        name="WS Cancel Check",
+        environment=EnvironmentProfile.INDIA_MAINNET,
+        symbol="ETHUSD",
+        product_id=3136,
+        initial_start_ltp_usd=Decimal("1700"),
+        center_point_usd=Decimal("1700"),
+        strategy_config=StrategyConfig(
+            strategy_mode="RECORDED_POINT_GRID",
+            buy_dip_pct=Decimal("0.0015"),
+            sell_profit_pct=Decimal("0.0015"),
+            tp_mode="STRICT_GROSS_PCT",
+            order_size_value=Decimal("1"),
+            leverage=1,
+            grid_window_size=5,
+        ),
+    )
+    await repo.save_bot(bot)
+    await repo.save_order(
+        OrderRecord(
+            client_order_id="b1_test_c5",
+            exchange_order_id="oid_b5",
+            bot_id=bot.bot_id,
+            environment=EnvironmentProfile.INDIA_MAINNET,
+            symbol="ETHUSD",
+            product_id=3136,
+            side=OrderSide.BUY,
+            limit_price=Decimal("1687"),
+            size=1,
+            unfilled_size=1,
+            state="open",
+        )
+    )
+
+    await orch.handle_private_event(
+        EnvironmentProfile.INDIA_MAINNET,
+        "orders",
+        {"result": [{"id": "oid_b5", "client_order_id": "b1_test_c5", "state": "cancelled"}]},
+    )
+    assert reconcile_calls == 0
+
+    # When ask has already crossed below B1 target, sync places crossing Buy (post_only=False)
+    adapter = FakeDeltaExchangeAdapter(initial_wallet_inr=Decimal("100000"))
+    prod = adapter.products[3136]
+    b1_target = Decimal("1697.45")
+    q_dip = MarketQuote(
+        symbol="ETHUSD",
+        ltp=Decimal("1697.00"),
+        mark_price=Decimal("1697.00"),
+        best_bid=Decimal("1696.95"),
+        best_ask=Decimal("1697.00"),
+    )
+    adapter.update_market_quote(q_dip)
+    placed_flags: list[bool] = []
+    orig_place = adapter.place_order
+
+    async def spy_place(*args, **kwargs):
+        if kwargs.get("side") == "buy" and kwargs.get("limit_price") == b1_target:
+            placed_flags.append(bool(kwargs.get("post_only")))
+        return await orig_place(*args, **kwargs)
+
+    adapter.place_order = spy_place  # type: ignore[method-assign]
+    await sync_sliding_grid_with_exchange(
+        bot=bot,
+        open_lots=[],
+        repo=repo,
+        adapter=adapter,
+        product=prod,
+        quote=q_dip,
+        book=None,
+        exchange_open_orders=[],
+        exch_long_qty=0,
+        wallet_avail_inr=Decimal("100000"),
+        now=datetime(2026, 12, 1, 14, 10, tzinfo=timezone.utc),
+    )
+    adapter.place_order = orig_place  # type: ignore[method-assign]
+    assert placed_flags and placed_flags[0] is False
+    await orch.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_direct_delta_time_filtered_history_and_orders_api(monkeypatch):
+    """
+    Verify:
+    1) DeltaRestAdapter.get_orders_history and get_fills send product_ids, microsecond start_time/end_time, and follow meta.after pagination.
+    2) GET /api/v1/bots/{bot_id}/history and /api/v1/trades/history return coin-specific orders_history + fills filtered by time range.
+    """
+    from datetime import timedelta
+
+    rest = DeltaRestAdapter(rest_url="https://api.india.delta.exchange")
+    calls: list[dict[str, object]] = []
+
+    async def fake_env(method, path, params=None, body=None, private=False, use_cdn=False, return_envelope=False):
+        calls.append({"path": path, "params": dict(params or {})})
+        after = (params or {}).get("after")
+        if after == "cursor_2":
+            return {"result": [{"id": "o_p2", "product_id": 3136, "side": "sell", "size": 1, "unfilled_size": 0, "state": "closed"}], "meta": {}}
+        return {
+            "result": [{"id": "o_p1", "product_id": 3136, "side": "buy", "size": 1, "unfilled_size": 0, "state": "closed"}],
+            "meta": {"after": "cursor_2"},
+        }
+
+    rest._request = fake_env  # type: ignore[method-assign]
+    rows = await rest.get_orders_history(
+        product_id=3136,
+        page_size=10,
+        start_time_us=1_700_000_000_000_000,
+        end_time_us=1_700_003_600_000_000,
+    )
+    await rest.close()
+    assert len(rows) == 2
+    assert calls[0]["path"] == "/v2/orders/history"
+    assert calls[0]["params"]["product_ids"] == "3136"
+    assert calls[0]["params"]["start_time"] == 1_700_000_000_000_000
+    assert calls[0]["params"]["end_time"] == 1_700_003_600_000_000
+    assert calls[1]["params"]["after"] == "cursor_2"
+
+    # API time-range filtering test using FastAPI + FakeDeltaExchangeAdapter
+    async def noop_connect(self):
+        self.connected = False
+        self.last_error = "Isolated unit test mode"
+
+    async def noop_ws_start(self):
+        return None
+
+    async def fake_products(self):
+        return []
+
+    monkeypatch.setattr(RedisManager, "connect", noop_connect)
+    monkeypatch.setattr("app.adapters.delta_ws.DeltaWebSocketManager.start", noop_ws_start)
+    monkeypatch.setattr("app.adapters.delta_rest.DeltaRestAdapter.get_products", fake_products)
+
+    with TestClient(app) as client:
+        orch = app.state.orchestrator
+        adapter = FakeDeltaExchangeAdapter(initial_wallet_inr=Decimal("300000"))
+        adapter.update_market_quote(MarketQuote(symbol="BTCUSD", ltp=Decimal("90000"), mark_price=Decimal("90000"), best_bid=Decimal("89995"), best_ask=Decimal("90000")))
+        orch.rest_adapters[EnvironmentProfile.INDIA_MAINNET] = adapter
+
+        created = client.post(
+            "/api/v1/bots",
+            json={
+                "name": "History Filter BTC",
+                "symbol": "BTCUSD",
+                "environment": "INDIA_MAINNET",
+                "ltp_source": "MANUAL_START_LTP",
+                "manual_start_ltp_usd": "90000",
+                "strategy_config": {"buy_dip_pct": "0.01", "sell_profit_pct": "0.01", "grid_window_size": 2},
+            },
+        )
+        assert created.status_code == 200
+        bot_id = created.json()["bot"]["bot_id"]
+
+        q_dip = MarketQuote(symbol="BTCUSD", ltp=Decimal("89000"), mark_price=Decimal("89000"), best_bid=Decimal("88995"), best_ask=Decimal("89000"))
+        await _push_quote(orch, adapter, q_dip)
+        await adapter.place_order(27, 1, "buy", Decimal("87000"), "b1_cancel_test", post_only=True)
+        await adapter.cancel_order(
+            next(o.order_id for o in adapter.open_orders.values() if o.client_order_id == "b1_cancel_test"),
+            27,
+        )
+
+        hist = client.get(f"/api/v1/bots/{bot_id}/history")
+        assert hist.status_code == 200
+        h_json = hist.json()
+        assert h_json["symbol"] == "BTCUSD"
+        assert h_json["source"] == "delta_exchange_live"
+        assert len(h_json["trades"]) >= 1
+        assert any(o["state"] == "cancelled" for o in h_json["orders_history"])
+
+        future_start = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        empty_hist = client.get(f"/api/v1/bots/{bot_id}/history?start_ts={future_start}")
+        assert empty_hist.status_code == 200
+        assert empty_hist.json()["trades"] == []
+        assert empty_hist.json()["orders_history"] == []
+
+
+@pytest.mark.asyncio
+async def test_redis_store_and_leader_lock_protocol():
+    """Exercise all RedisManager & TradingRepository Redis code paths without requiring a live container."""
+    from app.models.domain import OrderRecord, OrderSide, TradeFill
+
+    class FakePipeline:
+        def __init__(self, store: "FakeRedis") -> None:
+            self.ops: list[tuple] = []
+            self.store = store
+
+        def set(self, k: str, v: str, ex: int | None = None):
+            self.ops.append(("set", k, v, ex))
+            return self
+
+        async def execute(self):
+            for _, k, v, _ in self.ops:
+                self.store.kv[k] = v
+            return [True] * len(self.ops)
+
+    class FakeRedis:
+        def __init__(self) -> None:
+            self.kv: dict[str, str] = {}
+            self.hashes: dict[str, dict[str, str]] = {}
+
+        async def ping(self):
+            return True
+
+        async def get(self, k: str):
+            return self.kv.get(k)
+
+        async def set(self, k: str, v: str, nx: bool = False, ex: int | None = None):
+            if nx and k in self.kv:
+                return None
+            self.kv[k] = v
+            return True
+
+        async def expire(self, k: str, ttl: int):
+            return k in self.kv
+
+        async def delete(self, *keys: str):
+            for k in keys:
+                self.kv.pop(k, None)
+                self.hashes.pop(k, None)
+            return len(keys)
+
+        async def hset(self, k: str, field: str | None = None, value: str | None = None, mapping: dict[str, str] | None = None):
+            h = self.hashes.setdefault(k, {})
+            if mapping:
+                h.update(mapping)
+            elif field is not None and value is not None:
+                h[field] = value
+            return 1
+
+        async def hget(self, k: str, field: str):
+            return self.hashes.get(k, {}).get(field)
+
+        async def hgetall(self, k: str):
+            return dict(self.hashes.get(k, {}))
+
+        async def hdel(self, k: str, field: str):
+            return 1 if self.hashes.get(k, {}).pop(field, None) is not None else 0
+
+        def pipeline(self):
+            return FakePipeline(self)
+
+        async def aclose(self):
+            return None
+
+    rm = RedisManager(url="redis://127.0.0.1:6379/0", prefix="bot1test")
+    rm.client = FakeRedis()  # type: ignore[assignment]
+    rm.connected = True
+
+    diag = await rm.ping_diagnostics()
+    assert diag["connected"] is True and diag["latency_ms"] is not None
+    assert await rm.acquire_leader_lock(ttl_seconds=15) is True
+    assert await rm.renew_leader_lock(ttl_seconds=15) is True
+
+    repo = TradingRepository(redis=rm)
+    bot = BotDocument(
+        bot_id="bot_red_01",
+        name="Redis ETH",
+        environment=EnvironmentProfile.INDIA_MAINNET,
+        symbol="ETHUSD",
+        product_id=3136,
+        initial_start_ltp_usd=Decimal("1700"),
+        center_point_usd=Decimal("1700"),
+    )
+    await repo.save_bot(bot)
+    # Clear local mem mirror to prove get_bot & list_bots read back accurately from Redis Hash
+    repo._mem_bots.clear()
+    loaded = await repo.get_bot("bot_red_01")
+    assert loaded is not None and loaded.center_point_usd == Decimal("1700")
+    assert len(await repo.list_bots()) == 1
+
+    ord_rec = OrderRecord(
+        client_order_id="b1_red_c1",
+        exchange_order_id="eid_red_1",
+        bot_id="bot_red_01",
+        environment=EnvironmentProfile.INDIA_MAINNET,
+        symbol="ETHUSD",
+        product_id=3136,
+        side=OrderSide.BUY,
+        limit_price=Decimal("1697"),
+        size=1,
+        unfilled_size=1,
+    )
+    await repo.save_order(ord_rec)
+    repo._mem_orders.clear()
+    repo._mem_orders_by_eid.clear()
+    found_ord = await repo.get_order_by_exchange_id("eid_red_1")
+    assert found_ord is not None and found_ord.client_order_id == "b1_red_c1"
+
+    tf = TradeFill(
+        fill_id="fill_red_99",
+        bot_id="bot_red_01",
+        environment=EnvironmentProfile.INDIA_MAINNET,
+        symbol="ETHUSD",
+        side=OrderSide.BUY,
+        price_usd=Decimal("1697"),
+        size=1,
+    )
+    assert await repo.record_trade_if_new(tf) is True
+    assert await repo.record_trade_if_new(tf) is False  # atomic NX deduplication in Redis!
+
+    assert await repo.delete_bot("bot_red_01") is True
+    await rm.release_leader_lock()
+    await rm.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_stale_ws_quote_post_only_retry_and_waiting_trigger_ceiling():
+    from app.core.center_engine import evaluate_tick_actions
+    from app.core.grid_sync import sync_sliding_grid_with_exchange
+    from app.models.domain import LotStatus, PositionLot
+
+    adapter = FakeDeltaExchangeAdapter(initial_wallet_inr=Decimal("300000"))
+    eth = ProductSpec(
+        product_id=3136,
+        symbol="ETHUSD",
+        tick_size=Decimal("0.05"),
+        contract_value=Decimal("0.01"),
+        maker_commission_rate=Decimal("0.0002"),
+        taker_commission_rate=Decimal("0.0005"),
+    )
+    adapter.products[3136] = eth
+    repo = TradingRepository(redis=None)
+    now = datetime(2026, 12, 2, 3, 0, tzinfo=timezone.utc)
+
+    cfg = StrategyConfig(
+        strategy_mode="RECORDED_POINT_GRID",
+        exit_mode="FIXED_LIMIT_BOOK",
+        buy_dip_pct=Decimal("0.0015"),
+        sell_profit_pct=Decimal("0.0015"),
+        tp_mode="STRICT_GROSS_PCT",
+        min_open_gap_pct=Decimal("0.0"),
+        order_size_mode="CONTRACTS",
+        order_size_value=Decimal("1"),
+        leverage=1,
+        grid_window_size=2,
+        safeguards=SafeguardsConfig(min_seconds_between_buys=0, max_entry_spread_pct=Decimal("0.05")),
+    )
+    bot = BotDocument(
+        bot_id="bot_stale_ws",
+        name="Stale Quote Grid",
+        environment=EnvironmentProfile.INDIA_MAINNET,
+        symbol="ETHUSD",
+        product_id=3136,
+        initial_start_ltp_usd=Decimal("1700.00"),
+        center_point_usd=Decimal("1700.00"),
+        strategy_config=cfg,
+    )
+    lot = PositionLot(
+        lot_id="lot_stale_1",
+        bot_id="bot_stale_ws",
+        sequence_no=1,
+        environment=EnvironmentProfile.INDIA_MAINNET,
+        symbol="ETHUSD",
+        product_id=3136,
+        contract_value=Decimal("0.01"),
+        center_before_entry_usd=Decimal("1702.55"),
+        entry_client_oid="b1_stale_1",
+        entry_price_usd=Decimal("1700.00"),
+        contracts=1,
+        remaining_contracts=1,
+        target_sell_price_usd=Decimal("1702.55"),
+        status=LotStatus.OPEN_ACTIVE,
+        opened_at=now,
+        updated_at=now,
+    )
+
+    placed_calls: list[tuple[str, Decimal, bool]] = []
+    oid_seq = 9000
+
+    async def mock_place_order(
+        product_id: int,
+        side: str,
+        size: int,
+        limit_price: Decimal,
+        client_order_id: str,
+        post_only: bool = True,
+        reduce_only: bool = False,
+        order_type: str = "limit_order",
+    ):
+        nonlocal oid_seq
+        placed_calls.append((side, Decimal(str(limit_price)), post_only))
+        oid_seq += 1
+        if post_only and side == "sell" and Decimal(str(limit_price)) == Decimal("1702.55"):
+            return {
+                "id": oid_seq,
+                "state": "cancelled",
+                "cancellation_reason": "post_only",
+                "client_order_id": client_order_id,
+                "limit_price": str(limit_price),
+            }
+        return {
+            "id": oid_seq,
+            "state": "open",
+            "client_order_id": client_order_id,
+            "limit_price": str(limit_price),
+            "size": size,
+            "unfilled_size": size,
+        }
+
+    adapter.place_order = mock_place_order  # type: ignore[method-assign]
+
+    # Local WS quote lags far behind actual exchange market (best_bid=1699.95 while exchange crossed 1702.55)
+    stale_quote = MarketQuote(
+        symbol="ETHUSD",
+        ltp=Decimal("1700.00"),
+        mark_price=Decimal("1700.00"),
+        best_bid=Decimal("1699.95"),
+        best_ask=Decimal("1700.00"),
+    )
+    res = await sync_sliding_grid_with_exchange(
+        bot=bot,
+        open_lots=[lot],
+        repo=repo,
+        adapter=adapter,
+        product=eth,
+        quote=stale_quote,
+        book=None,
+        exchange_open_orders=[],
+        exch_long_qty=1,
+        wallet_avail_inr=Decimal("100000"),
+        now=now,
+    )
+    # S1 at 1702.55 tried post_only=True then immediately retried at EXACT fixed 1702.55 with post_only=False
+    assert ("sell", Decimal("1702.55"), True) in placed_calls
+    assert ("sell", Decimal("1702.55"), False) in placed_calls
+    assert res["placed_sells"] >= 1
+    assert bot.active_sell_orders[0].target_price_usd == Decimal("1702.55")
+    assert bot.active_buy_orders[0].target_price_usd == Decimal("1697.45")
+
+    # Part B: WAITING_TRIGGER crossing above ceiling clamps Center Point C <= max_buy_price_usd
+    bot_wait = BotDocument(
+        bot_id="bot_wait_ceil",
+        name="Trigger Clamp Bot",
+        environment=EnvironmentProfile.INDIA_MAINNET,
+        symbol="ETHUSD",
+        product_id=3136,
+        status=BotStatus.WAITING_TRIGGER,
+        initial_start_ltp_usd=Decimal("1690.00"),
+        center_point_usd=Decimal("1690.00"),
+        trigger_start_price_usd=Decimal("1695.00"),
+        max_buy_price_usd=Decimal("1700.00"),
+        strategy_config=cfg,
+    )
+    gap_quote = MarketQuote(
+        symbol="ETHUSD",
+        ltp=Decimal("1720.00"),
+        mark_price=Decimal("1720.00"),
+        best_bid=Decimal("1719.95"),
+        best_ask=Decimal("1720.00"),
+    )
+    plan = evaluate_tick_actions(bot_wait, [], gap_quote, None, eth, Decimal("100000"), now)
+    assert plan.new_status != BotStatus.WAITING_TRIGGER
+    assert bot_wait.center_point_usd == Decimal("1700.00")
+    assert bot_wait.next_buy_price_usd is not None and bot_wait.next_buy_price_usd < Decimal("1700.00")
+
+
+@pytest.mark.asyncio
+async def test_live_hardening_private_ws_auth_and_rest_clock_sync():
+    import email.utils
+    import json
+    import time
+    import httpx
+    from app.adapters.delta_ws import DeltaWebSocketManager
+
+    # 1. Private WS auth rejection never falsely reports private_connected=True
+    ws = DeltaWebSocketManager(ws_public_url="wss://example.com", ws_private_url="wss://example.com", api_key="k", api_secret="s")
+    should_close_bad = await ws._handle_private_message(
+        json.dumps({"type": "key-auth", "payload": {"status": "failed"}, "message": "Invalid signature"})
+    )
+    assert should_close_bad is True
+    assert ws.private_connected is False
+    assert ws.last_error and "Invalid signature" in ws.last_error
+
+    should_close_ok = await ws._handle_private_message(
+        json.dumps({"type": "key-auth", "payload": {"status": "authenticated"}})
+    )
+    assert should_close_ok is False
+    assert ws.private_connected is True
+    assert ws.last_error is None
+
+    # 2. REST adapter auto-calibrates server clock offset from Date header & recovers from 401 expired_signature
+    rest = DeltaRestAdapter(rest_url="https://api.india.delta.exchange", api_key="k", api_secret="s")
+    req_timestamps: list[int] = []
+    attempt = 0
+
+    async def fake_http_request(method, url, headers=None, content=None):
+        nonlocal attempt
+        attempt += 1
+        req_timestamps.append(int((headers or {})["timestamp"]))
+        if attempt == 1:
+            return httpx.Response(
+                401,
+                json={"error": {"code": "expired_signature", "message": "Signature expired"}},
+                headers={"Date": email.utils.formatdate(time.time() + 60, usegmt=True)},
+            )
+        return httpx.Response(200, json={"success": True, "result": {"id": "profile_ok"}})
+
+    rest._client.request = fake_http_request  # type: ignore[method-assign]
+    profile = await rest.get_profile()
+    await rest.close()
+    assert profile["id"] == "profile_ok"
+    assert attempt == 2
+    assert 55 <= rest.server_time_offset_sec <= 65
+    assert req_timestamps[1] - req_timestamps[0] >= 55
+
+
+def test_live_hardening_vault_persistence_and_delta_fill_normalization(tmp_path):
+    from app.api.routes_trades import normalize_delta_fill
+    from app.utils.crypto import SecretVault
+
+    key_path = tmp_path / ".bot1_vault.key"
+    v1 = SecretVault("", key_file=key_path)
+    cipher = v1.encrypt("delta_live_secret_123")
+    # Fresh instance (simulates engine restart) reads persisted key file cleanly
+    v2 = SecretVault("", key_file=key_path)
+    assert v2.decrypt(cipher) == "delta_live_secret_123"
+
+    # Real Delta Exchange /v2/fills payload has `commission` and NO `fee_inr` (must NOT crash!)
+    eth = ProductSpec(product_id=3136, symbol="ETHUSD", tick_size=Decimal("0.05"), contract_value=Decimal("0.01"))
+    raw_fill = {
+        "id": "df_101",
+        "order_id": "ord_99",
+        "client_order_id": "b1_test_s0001_b0",
+        "product_id": 3136,
+        "product_symbol": "ETHUSD",
+        "side": "buy",
+        "price": "1700.00",
+        "size": 1,
+        "role": "maker",
+        "commission": "0.01",
+        "settling_asset_symbol": "USD",
+        "created_at": 1700000000000000,
+    }
+    norm = normalize_delta_fill(raw_fill, EnvironmentProfile.INDIA_MAINNET, bot_id="bot_x", product=eth)
+    assert Decimal(norm["fee_inr"]) > Decimal("0")
+    assert Decimal(norm["gst_inr"]) > Decimal("0")
+
+
+@pytest.mark.asyncio
+async def test_live_hardening_nonblocking_coalescer_and_market_close_on_stop(monkeypatch):
+    import asyncio
+
+    # 1. Non-blocking coalescer handles rapid ticks cleanly & processes latest price
+    redis = RedisManager(url="")
+    repo = TradingRepository(redis=redis)
+    orch = BotOrchestrator(redis=redis, repo=repo)
+    orch._running = True
+    orch.has_leader_lock = True
+    seen_ltps: list[Decimal] = []
+
+    async def slow_eval(bot_id: str, quote: MarketQuote) -> None:
+        seen_ltps.append(quote.ltp)
+        await asyncio.sleep(0.02)
+
+    orch._evaluate_bot_on_quote = slow_eval  # type: ignore[method-assign]
+    bot = BotDocument(
+        bot_id="bot_coal",
+        name="Coalesce ETH",
+        environment=EnvironmentProfile.INDIA_MAINNET,
+        symbol="ETHUSD",
+        product_id=3136,
+        initial_start_ltp_usd=Decimal("1700"),
+        center_point_usd=Decimal("1700"),
+    )
+    await repo.save_bot(bot)
+
+    for px in ("1701", "1702", "1703", "1704", "1705"):
+        await orch.enqueue_market_quote(
+            MarketQuote(symbol="ETHUSD", ltp=Decimal(px), mark_price=Decimal(px), best_bid=Decimal(px), best_ask=Decimal(px))
+        )
+    await asyncio.sleep(0.08)
+    assert seen_ltps[-1] == Decimal("1705")
+    assert len(seen_ltps) < 5
+    await orch.shutdown()
+
+    # 2. stop_bot(..., close_positions_at_market=True) submits real market_order reduce_only sell
+    async def noop_connect(self):
+        self.connected = False
+
+    async def noop_ws_start(self):
+        return None
+
+    async def fake_products(self):
+        return []
+
+    monkeypatch.setattr(RedisManager, "connect", noop_connect)
+    monkeypatch.setattr("app.adapters.delta_ws.DeltaWebSocketManager.start", noop_ws_start)
+    monkeypatch.setattr("app.adapters.delta_rest.DeltaRestAdapter.get_products", fake_products)
+
+    with TestClient(app) as client:
+        api_orch = app.state.orchestrator
+        adapter = FakeDeltaExchangeAdapter(initial_wallet_inr=Decimal("300000"))
+        adapter.positions[3136] = {"size": 2, "entry_price": Decimal("1700"), "margin_inr": Decimal("3000")}
+        adapter.update_market_quote(MarketQuote(symbol="ETHUSD", ltp=Decimal("1710"), mark_price=Decimal("1710"), best_bid=Decimal("1709.95"), best_ask=Decimal("1710")))
+        api_orch.rest_adapters[EnvironmentProfile.INDIA_MAINNET] = adapter
+
+        placed_orders: list[dict[str, object]] = []
+        orig_place = adapter.place_order
+
+        async def spy_place(**kwargs):
+            placed_orders.append(dict(kwargs))
+            return await orig_place(**kwargs)
+
+        adapter.place_order = spy_place  # type: ignore[method-assign]
+        res_create = client.post(
+            "/api/v1/bots",
+            json={"name": "Close Market Test", "symbol": "ETHUSD", "environment": "INDIA_MAINNET", "ltp_source": "MANUAL_START_LTP", "manual_start_ltp_usd": "1710"},
+        )
+        assert res_create.status_code == 200
+        bid = res_create.json()["bot"]["bot_id"]
+
+        res_stop = client.post(f"/api/v1/bots/{bid}/stop", json={"close_positions_at_market": True})
+        assert res_stop.status_code == 200
+        assert res_stop.json()["bot"]["status"] == "STOPPED"
+        assert any(o.get("order_type") == "market_order" and o.get("reduce_only") is True and o.get("size") == 2 for o in placed_orders)
+        pos_after = await adapter.get_position(3136)
+        assert pos_after is None
+
+
+@pytest.mark.asyncio
+async def test_env_credentials_priority_over_stale_redis_and_save_roundtrip(tmp_path, monkeypatch):
+    import app.config as cfg_mod
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "REDIS_URL=redis://127.0.0.1:6379/0\nDELTA_INDIA_API_KEY=env_key_12345\nDELTA_INDIA_API_SECRET=env_secret_67890\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(cfg_mod, "ENV_FILE_PATH", env_file)
+    monkeypatch.setattr(cfg_mod.settings, "delta_india_api_key", "")
+    monkeypatch.setattr(cfg_mod.settings, "delta_india_api_secret", "")
+
+    redis = RedisManager(url="")
+    repo = TradingRepository(redis=redis)
+    orch = BotOrchestrator(redis=redis, repo=repo)
+    # Seed a stale/older Redis credential record — .env MUST always win when present!
+    await repo.save_credentials(
+        EnvironmentProfile.INDIA_MAINNET,
+        {
+            "api_key_masked": "old...key",
+            "api_key_encrypted": orch.vault.encrypt("old_redis_key"),
+            "api_secret_encrypted": orch.vault.encrypt("old_redis_secret"),
+        },
+    )
+    adapter = await orch.get_adapter(EnvironmentProfile.INDIA_MAINNET)
+    assert getattr(adapter, "api_key", "") == "env_key_12345"
+    assert getattr(adapter, "api_secret", "") == "env_secret_67890"
+
+    # Updating .env dynamically reloads adapter credentials automatically
+    assert cfg_mod.settings.save_live_credentials_to_env("new_env_key_99", "new_env_sec_99", env_path=env_file) is True
+    assert "DELTA_INDIA_API_KEY=new_env_key_99" in env_file.read_text(encoding="utf-8")
+    refreshed = await orch.get_adapter(EnvironmentProfile.INDIA_MAINNET)
+    assert getattr(refreshed, "api_key", "") == "new_env_key_99"
+    await refreshed.close()
+    await orch.shutdown()
+
+
+def test_dashboard_bearer_auth_http_ws_and_cors_trailing_slash(tmp_path, monkeypatch):
+    from starlette.websockets import WebSocketDisconnect
+    import app.config as cfg_mod
+
+    # 1. Verify CORS origin trailing-slash normalization
+    norm = cfg_mod.Settings(allowed_origins="https://my-site.netlify.app/ , http://localhost:3001/")
+    assert norm.cors_origins == ["https://my-site.netlify.app", "http://localhost:3001"]
+
+    # 2. Configure isolated .env with DASHBOARD_AUTH_TOKEN
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "REDIS_URL=redis://127.0.0.1:6379/0\nDASHBOARD_AUTH_TOKEN=secret_tok_99\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(cfg_mod, "ENV_FILE_PATH", env_file)
+    monkeypatch.setattr(cfg_mod.settings, "dashboard_auth_token", "secret_tok_99")
+
+    async def noop_connect(self):
+        self.connected = False
+
+    async def noop_ws_start(self):
+        return None
+
+    async def fake_products(self):
+        return []
+
+    monkeypatch.setattr(RedisManager, "connect", noop_connect)
+    monkeypatch.setattr("app.adapters.delta_ws.DeltaWebSocketManager.start", noop_ws_start)
+    monkeypatch.setattr("app.adapters.delta_rest.DeltaRestAdapter.get_products", fake_products)
+
+    with TestClient(app) as client:
+        # Public /health succeeds (200) for Docker/Caddy probes without leaking runtime state
+        h_locked = client.get("/api/v1/health")
+        assert h_locked.status_code == 200
+        assert h_locked.json()["auth_required"] is True
+        assert h_locked.json()["locked"] is True
+
+        h_unlocked = client.get("/api/v1/health", headers={"Authorization": "Bearer secret_tok_99"})
+        assert h_unlocked.status_code == 200
+        assert h_unlocked.json()["auth_required"] is True
+        assert h_unlocked.json()["locked"] is False
+
+        # Protected HTTP endpoints reject missing/bad token with 401 and accept valid Bearer / X-Engine-Token
+        for path in (
+            "/api/v1/bots",
+            "/api/v1/trades/export.csv",
+            "/api/v1/account/overview",
+            "/api/v1/settings/credentials",
+            "/api/v1/markets/products",
+            "/api/v1/system/diagnostics",
+        ):
+            assert client.get(path).status_code == 401
+            assert client.get(path, headers={"Authorization": "Bearer wrong"}).status_code == 401
+
+        assert client.get("/api/v1/bots", headers={"Authorization": "Bearer secret_tok_99"}).status_code == 200
+        csv_res = client.get("/api/v1/trades/export.csv", headers={"X-Engine-Token": "secret_tok_99"})
+        assert csv_res.status_code == 200
+        assert "text/csv" in csv_res.headers.get("content-type", "")
+
+        # WebSocket /api/v1/stream rejects missing or wrong token, accepts ?token=secret_tok_99
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect("/api/v1/stream"):
+                pass
+
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect("/api/v1/stream?token=wrong"):
+                pass
+
+        with client.websocket_connect("/api/v1/stream?token=secret_tok_99"):
+            pass

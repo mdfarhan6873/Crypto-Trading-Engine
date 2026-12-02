@@ -1,0 +1,7 @@
+{$ENGINE_DOMAIN::80} {
+	encode zstd gzip
+
+	reverse_proxy engine:8001 {
+		header_up X-Real-IP {remote_host}
+	}
+}

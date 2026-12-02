@@ -1,0 +1,28 @@
+# Environment & Secrets (never commit real .env files)
+.env
+.env.*
+!.env.example
+!.env.prod.example
+!.env.local.example
+*.key
+*.pem
+.bot1_vault.key
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Next.js / Node
+node_modules/
+.next/
+.next-dev/
+out/
+dist/
+*.tsbuildinfo
+
+# Logs & Temp
+*.log
+*.tmp

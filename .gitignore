@@ -1,0 +1,17 @@
+# Secrets & local env files (never commit real credentials or vault keys)
+.env
+.env.*
+!.env.example
+!.env.prod.example
+!.env.local.example
+*.key
+*.pem
+.bot1_vault.key
+
+# OS / Editor / Temp
+.DS_Store
+Thumbs.db
+desktop.ini
+*.tmp
+*.log
+*.tsbuildinfo

@@ -1,0 +1,12 @@
+# Netlify configuration when deploying Bot_1 repository root.
+# Set these two Environment Variables in Netlify UI -> Site configuration -> Environment variables:
+#   NEXT_PUBLIC_ENGINE_HTTP_URL = https://your-engine-domain (e.g. https://13-200-45-67.sslip.io)
+#   NEXT_PUBLIC_ENGINE_WS_URL   = wss://your-engine-domain   (e.g. wss://13-200-45-67.sslip.io)
+
+[build]
+  base = "Dashboard"
+  command = "npm run build"
+  publish = ".next"
+
+[[plugins]]
+  package = "@netlify/plugin-nextjs"
