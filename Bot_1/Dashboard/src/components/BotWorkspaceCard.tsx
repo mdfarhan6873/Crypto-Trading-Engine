@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ChevronUp,
   Download,
@@ -134,6 +134,22 @@ export function BotWorkspaceCard({
     const t = setInterval(() => loadDetail(true), 10000);
     return () => clearInterval(t);
   }, [isExpanded, loadDetail]);
+
+  const execSig = `${bot.stats_inr?.total_buys_executed || 0}:${bot.stats_inr?.total_sells_completed || 0}:${bot.center_point_usd}`;
+  const lastExecSigRef = useRef<string>("");
+  useEffect(() => {
+    if (!isExpanded) {
+      lastExecSigRef.current = "";
+      return;
+    }
+    if (!hasLoadedDetail) {
+      lastExecSigRef.current = execSig;
+      return;
+    }
+    if (lastExecSigRef.current === execSig) return;
+    lastExecSigRef.current = execSig;
+    void loadDetail(true);
+  }, [isExpanded, hasLoadedDetail, execSig, loadDetail]);
 
   const handlePauseResume = async () => {
     setBusyAction(true);
@@ -360,13 +376,13 @@ export function BotWorkspaceCard({
       {/* Main Split Body: Left = Chart, Right = Bot Details & Trade Details in Short */}
       <div className="grid grid-cols-1 gap-3.5 p-3.5 lg:grid-cols-12">
         {/* Left: Chart */}
-        <div className={isExpanded ? "lg:col-span-5" : "lg:col-span-5"}>
+        <div className={isExpanded ? "lg:col-span-6" : "lg:col-span-5"}>
           <TradingViewPositionChart
             bot={bot}
             openLots={openLots}
             executionPoints={execPoints}
             liveLtp={ltp}
-            height={isExpanded ? 280 : 210}
+            height={isExpanded ? 320 : 210}
             variant={isExpanded ? "expanded" : "compact"}
             headerAction={
               isExpanded ? (
@@ -382,7 +398,7 @@ export function BotWorkspaceCard({
         </div>
 
         {/* Right: Bot Details & Short Trade Details */}
-        <div className="flex flex-col justify-between space-y-3 lg:col-span-7">
+        <div className={`flex flex-col justify-between space-y-3 ${isExpanded ? "lg:col-span-6" : "lg:col-span-7"}`}>
           {/* Rule Badges */}
           <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-medium">
             <span className="rounded border border-blue-200 bg-blue-50 px-2 py-0.5 text-blue-700">
