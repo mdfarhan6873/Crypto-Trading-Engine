@@ -674,6 +674,22 @@ async def refresh_bot_orders(request: Request, bot_id: str) -> dict:
         bot.last_safeguard_reason = None
         bot.cooldown_until = None
         bot.active_sell_trailing_peak_usd = None
+        bot.trigger_start_price_usd = None
+
+        # Settle any just-executed fills & exchange holdings delta BEFORE resetting C so lots stay 100% synced
+        try:
+            await reconcile_bot_with_exchange(
+                bot, orch.repo, adapter, product, run_startup_catchup=False, place_orders=False
+            )
+            latest_after_sync = await orch.repo.get_bot(bot_id)
+            if latest_after_sync is not None:
+                bot = latest_after_sync
+        except Exception:
+            pass
+
+        bot.active_buy_orders = []
+        bot.active_sell_orders = []
+        sync_primary_order_fields(bot)
 
         orch.invalidate_wallet_cache(bot.environment)
         quote_res, oo_res, pos_res, wallet_res = await asyncio.gather(
@@ -695,6 +711,10 @@ async def refresh_bot_orders(request: Request, bot_id: str) -> dict:
                 best_ask=bot.last_observed_ltp_usd or bot.center_point_usd,
             ))
         )
+        if quote.ltp > ZERO:
+            orch.quotes[bot.symbol] = quote
+            orch.quotes_by_env[(bot.environment, bot.symbol)] = quote
+
         raw_open_orders = oo_res if isinstance(oo_res, list) else []
         exchange_open_orders = [
             o
@@ -751,22 +771,31 @@ async def refresh_bot_orders(request: Request, bot_id: str) -> dict:
             fresh_wallet_cb=_fresh_wallet,
         )
 
-        bot.margin_state_inr.funds_exhausted = grid_res["funds_exhausted"]
-        if bot.status != BotStatus.PAUSED:
-            if above_ceiling:
-                bot.status = BotStatus.UPPER_LIMIT_SELL_ONLY
-            elif grid_res["funds_exhausted"] and not bot.active_buy_orders:
-                bot.status = BotStatus.FUNDS_EXHAUSTED_HOLDING
-            elif exch_held > 0:
-                bot.status = BotStatus.HOLDING_ACTIVE
-            else:
-                bot.status = BotStatus.ARMED_FLAT
+        if grid_res.get("needs_reconcile") or grid_res.get("any_fill"):
+            await orch.repo.save_bot(bot)
+            await reconcile_bot_with_exchange(bot, orch.repo, adapter, product, run_startup_catchup=False)
+            latest_after_fill = await orch.repo.get_bot(bot_id)
+            if latest_after_fill is not None:
+                bot = latest_after_fill
+            open_lots = await orch.repo.list_lots(bot_id, only_open=True)
+            exch_held = sum(l.remaining_contracts for l in open_lots if l.remaining_contracts > 0)
+        else:
+            bot.margin_state_inr.funds_exhausted = grid_res["funds_exhausted"]
+            if bot.status != BotStatus.PAUSED:
+                if above_ceiling:
+                    bot.status = BotStatus.UPPER_LIMIT_SELL_ONLY
+                elif grid_res["funds_exhausted"] and not bot.active_buy_orders:
+                    bot.status = BotStatus.FUNDS_EXHAUSTED_HOLDING
+                elif exch_held > 0:
+                    bot.status = BotStatus.HOLDING_ACTIVE
+                else:
+                    bot.status = BotStatus.ARMED_FLAT
 
-        recompute_exchange_position_summary(bot, open_lots, product)
-        bot.next_buy_price_usd = compute_next_buy_price(bot, open_lots, product.tick_size)
-        bot.next_sell_price_usd = compute_next_sell_price(bot, open_lots, product)
-        bot.updated_at = now
-        await orch.repo.save_bot(bot)
+            recompute_exchange_position_summary(bot, open_lots, product)
+            bot.next_buy_price_usd = compute_next_buy_price(bot, open_lots, product.tick_size)
+            bot.next_sell_price_usd = compute_next_sell_price(bot, open_lots, product)
+            bot.updated_at = now
+            await orch.repo.save_bot(bot)
 
         await orch.repo.add_execution_point(
             ExecutionPoint(

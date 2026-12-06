@@ -233,7 +233,7 @@ async def sync_sliding_grid_with_exchange(
             slot.exchange_order_id = None
             slot.state = "pending"
 
-    desired_sells = build_desired_sell_slots(bot, sellable_qty, product, preserve_existing=True)
+    desired_sells = build_desired_sell_slots(bot, sellable_qty, product, preserve_existing=True, open_lots=open_lots)
 
     # Match desired sell slots to live exchange sell orders
     matched_sell_map: dict[int, dict[str, Any]] = {}

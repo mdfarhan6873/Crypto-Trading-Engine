@@ -1601,3 +1601,128 @@ def test_refresh_orders_cancels_all_recenters_at_live_ltp_and_clears_funding_fre
         res_det = client.get(f"/api/v1/bots/{bid}")
         assert res_det.status_code == 200
         assert any(ep["action"] == "REFRESH_RESET_GRID" for ep in res_det.json()["execution_points"])
+
+
+def test_refresh_orders_settles_missed_fills_and_protects_bot_lot_cost_floor(tmp_path, monkeypatch):
+    import asyncio
+    import app.config as cfg_mod
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("REDIS_URL=redis://127.0.0.1:6379/0\n", encoding="utf-8")
+    monkeypatch.setattr(cfg_mod, "ENV_FILE_PATH", env_file)
+    monkeypatch.setattr(cfg_mod.settings, "dashboard_auth_token", "")
+
+    async def noop_connect(self):
+        self.connected = False
+
+    async def noop_ws_start(self):
+        return None
+
+    async def fake_products(self):
+        return []
+
+    monkeypatch.setattr(RedisManager, "connect", noop_connect)
+    monkeypatch.setattr("app.adapters.delta_ws.DeltaWebSocketManager.start", noop_ws_start)
+    monkeypatch.setattr("app.adapters.delta_rest.DeltaRestAdapter.get_products", fake_products)
+
+    with TestClient(app) as client:
+        api_orch = app.state.orchestrator
+        adapter = FakeDeltaExchangeAdapter(initial_wallet_inr=Decimal("300000"))
+        adapter.positions[3136] = {"size": 2, "entry_price": Decimal("1740.00"), "margin_inr": Decimal("500")}
+        adapter.update_market_quote(
+            MarketQuote(
+                symbol="ETHUSD",
+                ltp=Decimal("1740.00"),
+                mark_price=Decimal("1740.00"),
+                best_bid=Decimal("1739.95"),
+                best_ask=Decimal("1740.00"),
+                funding_rate_8h=Decimal("0.0010"),
+            )
+        )
+        api_orch.rest_adapters[EnvironmentProfile.INDIA_MAINNET] = adapter
+
+        res_create = client.post(
+            "/api/v1/bots",
+            json={
+                "name": "ETH Safe Refresh Cost Floor Test",
+                "symbol": "ETHUSD",
+                "environment": "INDIA_MAINNET",
+                "ltp_source": "MANUAL_START_LTP",
+                "manual_start_ltp_usd": "1740.00",
+                "strategy_config": {
+                    "strategy_mode": "RECORDED_POINT_GRID",
+                    "exit_mode": "FIXED_LIMIT_BOOK",
+                    "buy_dip_pct": "0.005",
+                    "sell_profit_pct": "0.005",
+                    "tp_mode": "STRICT_GROSS_PCT",
+                    "order_size_mode": "CONTRACTS",
+                    "order_size_value": "1",
+                    "leverage": 1,
+                    "grid_window_size": 5,
+                },
+            },
+        )
+        assert res_create.status_code == 200
+        bot_doc = res_create.json()["bot"]
+        bid = bot_doc["bot_id"]
+        assert Decimal(bot_doc["active_buy_orders"][0]["target_price_usd"]) == Decimal("1731.30")
+
+        # 1. Exchange executes B1 ($1731.30, 1 ct) WITHOUT orchestrator processing WS fill yet
+        matched = adapter.update_market_quote(
+            MarketQuote(
+                symbol="ETHUSD",
+                ltp=Decimal("1731.00"),
+                mark_price=Decimal("1731.00"),
+                best_bid=Decimal("1730.95"),
+                best_ask=Decimal("1731.00"),
+                funding_rate_8h=Decimal("0.0010"),
+            )
+        )
+        assert len(matched) == 1
+        assert Decimal(matched[0]["price"]) == Decimal("1731.30")
+        assert adapter.positions[3136]["size"] == 3
+
+        # 2. Price sits at $1723.00 when user clicks Refresh (B1 missed fill hasn't been synced yet)
+        adapter.quotes["ETHUSD"] = MarketQuote(
+            symbol="ETHUSD",
+            ltp=Decimal("1723.00"),
+            mark_price=Decimal("1723.00"),
+            best_bid=Decimal("1722.95"),
+            best_ask=Decimal("1723.00"),
+            funding_rate_8h=Decimal("0.0010"),
+        )
+
+        res_ref = client.post(f"/api/v1/bots/{bid}/refresh-orders")
+        assert res_ref.status_code == 200
+        ref_body = res_ref.json()
+        ref_bot = ref_body["bot"]
+
+        # Missed buy fill MUST be settled first (total_buys_executed == 1, 3 held contracts) before resetting C = $1723.00
+        assert ref_bot["stats_inr"]["total_buys_executed"] == 1
+        assert ref_bot["stats_inr"]["open_contracts_total"] == 3
+        assert ref_bot["exchange_net_position"]["net_contracts"] == 3
+        assert Decimal(ref_body["new_center_usd"]) == Decimal("1723.00")
+        assert Decimal(ref_bot["center_point_usd"]) == Decimal("1723.00")
+
+        # Fresh 5 Buys placed below $1723.00 (B1 = $1714.35), while S1 stays profit-protected >= $1740.00
+        # for the bot-bought $1731.30 lot instead of selling at a net loss around $1731.65!
+        assert ref_body["placed_buys"] == 5
+        assert ref_body["placed_sells"] == 3
+        assert Decimal(ref_bot["active_buy_orders"][0]["target_price_usd"]) == Decimal("1714.35")
+        sell_prices = [Decimal(s["target_price_usd"]) for s in ref_bot["active_sell_orders"]]
+        assert sell_prices[0] >= Decimal("1740.00")
+        assert len(sell_prices) == 3
+
+        # 3. Subsequent 15s reconciler pass causes ZERO churn (keeps exact same open order IDs)
+        oids_after_refresh = {oid for oid, o in adapter.open_orders.items() if o.state == "open"}
+        assert len(oids_after_refresh) == 8
+
+        async def _run_reconcile_pass():
+            b = await api_orch.repo.get_bot(bid)
+            assert b is not None
+            prod = api_orch.products["ETHUSD"]
+            await reconcile_bot_with_exchange(b, api_orch.repo, adapter, prod, run_startup_catchup=False)
+
+        asyncio.run(_run_reconcile_pass())
+        oids_after_reconcile = {oid for oid, o in adapter.open_orders.items() if o.state == "open"}
+        assert oids_after_reconcile == oids_after_refresh

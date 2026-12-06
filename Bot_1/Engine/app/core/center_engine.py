@@ -184,16 +184,84 @@ def _min_rung_gap(ref_price: Decimal, step_pct: Decimal, tick_size: Decimal) -> 
     return max(tick_size, floor_to_tick(ref_price * step_pct * Decimal("0.50"), tick_size))
 
 
+def _non_adopted_slice_min_price(
+    bot: BotDocument,
+    open_lots: list[PositionLot] | None,
+    slot_qty: int,
+    offset_contracts: int,
+    product: ProductSpec,
+) -> Decimal | None:
+    """
+    Compute the minimum net-profitable sell price for the next `slot_qty` contracts
+    after skipping `offset_contracts` already allocated to lower sell rungs, matching
+    the exact lot-closing priority of `apply_recorded_grid_sell_fill`. Only enforces cost
+    floors on non-adopted (bot-bought) lots so pre-existing adopted bags continue grid trading.
+    """
+    if not open_lots or slot_qty <= 0:
+        return None
+    ordered = sorted(
+        (l for l in open_lots if l.remaining_contracts > 0),
+        key=lambda l: (1 if l.is_adopted else 0, l.entry_price_usd, -l.sequence_no),
+    )
+    skip = max(0, offset_contracts)
+    rem = slot_qty
+    weighted_entry_sum = ZERO
+    entry_fee_sum = ZERO
+    entry_gst_sum = ZERO
+    funding_sum = ZERO
+    covered_non_adopted = 0
+
+    for lot in ordered:
+        avail = lot.remaining_contracts
+        if skip >= avail:
+            skip -= avail
+            continue
+        usable = avail - skip
+        skip = 0
+        take = min(rem, usable)
+        rem -= take
+        if not lot.is_adopted:
+            weighted_entry_sum += lot.entry_price_usd * Decimal(take)
+            ratio = Decimal(take) / Decimal(max(1, lot.contracts))
+            entry_fee_sum += (lot.entry_fee_inr * ratio).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            entry_gst_sum += (lot.entry_gst_inr * ratio).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            funding_sum += (lot.accrued_funding_inr * ratio).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            covered_non_adopted += take
+        if rem <= 0:
+            break
+
+    if covered_non_adopted <= 0:
+        return None
+    avg_entry = weighted_entry_sum / Decimal(covered_non_adopted)
+    cfg = bot.strategy_config
+    min_profit_pct = max(min(cfg.buy_dip_pct, cfg.sell_profit_pct), Decimal("0.0006"))
+    return calc_target_sell_price(
+        entry_price_usd=avg_entry,
+        sell_profit_pct=min_profit_pct,
+        tick_size=product.tick_size,
+        contract_value=product.contract_value,
+        contracts=covered_non_adopted,
+        entry_fee_inr=entry_fee_sum,
+        entry_gst_inr=entry_gst_sum,
+        accrued_funding_inr=funding_sum,
+        inr_rate=bot.inr_conversion_rate,
+        exit_maker_rate=product.maker_commission_rate,
+        gst_rate=cfg.gst_rate,
+        tp_mode=cfg.tp_mode,
+    )
+
+
 def build_desired_sell_slots(
     bot: BotDocument,
     sellable_contracts: int,
     product: ProductSpec,
     preserve_existing: bool = True,
+    open_lots: list[PositionLot] | None = None,
 ) -> list[GridOrderSlot]:
     """
     Build up to `grid_window_size` (5) Sell limit slots strictly above Center C,
-    capped by actual sellable inventory contracts on Delta, and automatically
-    bridging any multi-rung gap above C or between preserved sell rungs.
+    capped by actual sellable inventory contracts on Delta, enforcing profit safety
+    on bot-bought lots and automatically bridging any multi-rung gap.
     """
     if sellable_contracts <= 0 or bot.center_point_usd <= ZERO:
         return []
@@ -202,71 +270,130 @@ def build_desired_sell_slots(
     max_slots = max(1, min(5, cfg.grid_window_size))
     min_step = min(cfg.buy_dip_pct, cfg.sell_profit_pct)
     max_sell_step = max(min_step, cfg.sell_profit_pct)
-    slots: list[GridOrderSlot] = []
 
+    s1_est_q = min(sellable_contracts, max(1, _step_batch_qty(bot, bot.center_point_usd, product)))
+    s1_grid_min = _step_sell_price(bot, bot.center_point_usd, s1_est_q, product, tp_mode_override=cfg.tp_mode)
+    s1_cost_floor = _non_adopted_slice_min_price(bot, open_lots, s1_est_q, 0, product)
+    sell_anchor = bot.center_point_usd
+    if s1_cost_floor is not None and s1_cost_floor > s1_grid_min:
+        implied_anchor = floor_to_tick(s1_cost_floor / (ONE + max_sell_step), product.tick_size)
+        if implied_anchor > sell_anchor:
+            sell_anchor = implied_anchor
+
+    slots: list[GridOrderSlot] = []
+    preserved_offset = 0
     if preserve_existing and bot.active_sell_orders:
-        cur = bot.center_point_usd
+        cur = sell_anchor
         for s in sorted(bot.active_sell_orders, key=lambda x: x.target_price_usd):
             if len(slots) >= max_slots:
                 break
-            if s.target_price_usd <= cur:
-                continue
-            min_sell_sep = _min_rung_gap(cur, min_step, product.tick_size)
-            if s.target_price_usd < cur + min_sell_sep:
+            est_next_q = min(
+                max(0, sellable_contracts - preserved_offset),
+                max(1, _step_batch_qty(bot, max(cur, bot.center_point_usd), product)),
+            )
+            slot_cost_floor = _non_adopted_slice_min_price(bot, open_lots, est_next_q, preserved_offset, product)
+            min_allowed = cur + _min_rung_gap(cur, min_step, product.tick_size)
+            if slot_cost_floor is not None:
+                min_allowed = max(min_allowed, slot_cost_floor)
+            if s.target_price_usd <= cur or s.target_price_usd < min_allowed:
                 continue
 
             # Bridge any multi-rung void (> ~1.95x step) before keeping a distant sell order
             for _ in range(max_slots):
-                if len(slots) >= max_slots:
+                if len(slots) >= max_slots or preserved_offset >= sellable_contracts:
                     break
+                cur_floor_anchor = cur
+                gap_q = min(
+                    max(0, sellable_contracts - preserved_offset),
+                    max(1, _step_batch_qty(bot, cur, product)),
+                )
+                gap_cost_floor = _non_adopted_slice_min_price(bot, open_lots, gap_q, preserved_offset, product)
+                if gap_cost_floor is not None and gap_cost_floor > _step_sell_price(bot, cur, gap_q, product):
+                    implied_c = floor_to_tick(gap_cost_floor / (ONE + max_sell_step), product.tick_size)
+                    if implied_c > cur_floor_anchor:
+                        cur_floor_anchor = implied_c
                 max_gap = max(
                     product.tick_size * Decimal("2"),
-                    ceil_to_tick(cur * max_sell_step * Decimal("1.95"), product.tick_size),
+                    ceil_to_tick(cur_floor_anchor * max_sell_step * Decimal("1.95"), product.tick_size),
                 )
-                if (s.target_price_usd - cur) <= max_gap:
+                if (s.target_price_usd - cur_floor_anchor) <= max_gap:
                     break
                 step_mode = cfg.tp_mode if len(slots) == 0 else "STRICT_GROSS_PCT"
-                est_q = _step_batch_qty(bot, cur, product)
-                fill_px = _step_sell_price(bot, cur, est_q, product, tp_mode_override=step_mode)
+                fill_px = _step_sell_price(bot, cur, gap_q, product, tp_mode_override=step_mode)
+                if gap_cost_floor is not None:
+                    fill_px = max(fill_px, gap_cost_floor)
                 if fill_px <= cur:
                     fill_px = cur + product.tick_size
                 fill_sep = _min_rung_gap(fill_px, min_step, product.tick_size)
                 if fill_px > s.target_price_usd - fill_sep:
                     break
+                new_q = min(
+                    max(1, sellable_contracts - preserved_offset),
+                    max(1, _step_batch_qty(bot, fill_px, product)),
+                )
                 slots.append(
                     GridOrderSlot(
                         rung_index=len(slots) + 1,
                         side=OrderSide.SELL,
                         target_price_usd=fill_px,
-                        size=max(1, _step_batch_qty(bot, fill_px, product)),
+                        size=new_q,
                         state="pending",
                     )
                 )
                 cur = fill_px
+                preserved_offset += new_q
 
-            if len(slots) < max_slots:
+            if len(slots) < max_slots and preserved_offset < sellable_contracts:
                 min_sell_sep = _min_rung_gap(cur, min_step, product.tick_size)
-                if s.target_price_usd >= cur + min_sell_sep:
+                keep_q = min(
+                    max(1, sellable_contracts - preserved_offset),
+                    max(1, _step_batch_qty(bot, s.target_price_usd, product)),
+                )
+                keep_floor = _non_adopted_slice_min_price(bot, open_lots, keep_q, preserved_offset, product)
+                min_req = cur + min_sell_sep
+                if keep_floor is not None:
+                    min_req = max(min_req, keep_floor)
+                if s.target_price_usd >= min_req:
                     slots.append(s.model_copy())
                     cur = s.target_price_usd
+                    preserved_offset += keep_q
 
-    # Allocate inventory across existing/new rungs up to max_slots
+    # Allocate inventory across existing/new rungs up to max_slots & enforce per-slice profit floor
     remaining = sellable_contracts
+    allocated_offset = 0
     sized_slots: list[GridOrderSlot] = []
     for s in slots:
         if remaining <= 0:
             break
         q = min(remaining, max(1, _step_batch_qty(bot, s.target_price_usd, product)))
+        slice_floor = _non_adopted_slice_min_price(bot, open_lots, q, allocated_offset, product)
+        prev_px = sized_slots[-1].target_price_usd if sized_slots else bot.center_point_usd
+        min_sep_prev = _min_rung_gap(prev_px, min_step, product.tick_size)
+        if slice_floor is not None and s.target_price_usd < slice_floor:
+            bumped = max(slice_floor, prev_px + min_sep_prev)
+            s = GridOrderSlot(
+                rung_index=len(sized_slots) + 1,
+                side=OrderSide.SELL,
+                target_price_usd=bumped,
+                size=q,
+                state="pending",
+            )
+        elif sized_slots and s.target_price_usd < prev_px + min_sep_prev:
+            continue
         s.size = q
         sized_slots.append(s)
         remaining -= q
+        allocated_offset += q
 
-    cur = sized_slots[-1].target_price_usd if sized_slots else bot.center_point_usd
+    cur = sized_slots[-1].target_price_usd if sized_slots else sell_anchor
     while len(sized_slots) < max_slots and remaining > 0:
-        est_q = _step_batch_qty(bot, cur, product)
+        est_q = min(remaining, max(1, _step_batch_qty(bot, cur, product)))
         # S1 uses configured tp_mode; S2..S5 above S1 advance by clean sell_profit_pct steps without 5x fee stacking
         step_mode = cfg.tp_mode if len(sized_slots) == 0 else "STRICT_GROSS_PCT"
-        next_px = _step_sell_price(bot, cur, min(remaining, est_q), product, tp_mode_override=step_mode)
+        next_px = _step_sell_price(bot, cur, est_q, product, tp_mode_override=step_mode)
+        slice_floor = _non_adopted_slice_min_price(bot, open_lots, est_q, allocated_offset, product)
+        if slice_floor is not None:
+            next_px = max(next_px, slice_floor)
         if next_px <= cur:
             next_px = cur + product.tick_size
         q = min(remaining, max(1, _step_batch_qty(bot, next_px, product)))
@@ -281,6 +408,7 @@ def build_desired_sell_slots(
         )
         cur = next_px
         remaining -= q
+        allocated_offset += q
 
     for idx, s in enumerate(sized_slots, start=1):
         s.rung_index = idx
@@ -492,6 +620,7 @@ def shift_window_on_buy_fill(
         total_held,
         product,
         preserve_existing=True,
+        open_lots=open_lots,
     )
     sync_primary_order_fields(bot)
 
@@ -538,6 +667,7 @@ def shift_window_on_sell_fill(
         total_held,
         product,
         preserve_existing=True,
+        open_lots=open_lots,
     )
 
     dip = effective_dip_pct(bot, len([l for l in open_lots if l.remaining_contracts > 0]))
@@ -658,7 +788,9 @@ def compute_next_sell_price(
         if center <= ZERO:
             return None
         sell_qty = min(total_qty, _step_batch_qty(bot, center, product))
-        return _step_sell_price(bot, center, sell_qty, product)
+        grid_px = _step_sell_price(bot, center, sell_qty, product)
+        cost_floor = _non_adopted_slice_min_price(bot, active, sell_qty, 0, product)
+        return max(grid_px, cost_floor) if cost_floor is not None else grid_px
 
     return min(l.target_sell_price_usd for l in active)
 
@@ -836,7 +968,9 @@ def adopt_exchange_surplus_lots(
     recompute_exchange_position_summary(bot, open_lots, product)
     if cfg.strategy_mode == "RECORDED_POINT_GRID":
         total_held_all = sum(l.remaining_contracts for l in open_lots if l.remaining_contracts > 0)
-        bot.active_sell_orders = build_desired_sell_slots(bot, total_held_all, product, preserve_existing=True)
+        bot.active_sell_orders = build_desired_sell_slots(
+            bot, total_held_all, product, preserve_existing=True, open_lots=open_lots
+        )
         sync_primary_order_fields(bot)
     bot.next_buy_price_usd = compute_next_buy_price(bot, open_lots, product.tick_size)
     bot.next_sell_price_usd = compute_next_sell_price(bot, open_lots, product)

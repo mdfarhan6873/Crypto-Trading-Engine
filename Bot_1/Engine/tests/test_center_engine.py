@@ -828,3 +828,55 @@ def test_gap_auto_heal_and_partial_fill_center_preservation():
     assert bot_p.center_point_usd == Decimal("41.83")
     assert bot_p.active_sell_orders[0].target_price_usd == Decimal("41.88")
     assert bot_p.active_buy_orders[0].target_price_usd == Decimal("41.78")
+
+    # 4. Profit safety: bot-bought lot at $42.10 must never sell at $41.85 after C resets to $41.80,
+    #    and mixed lots ($41.75 + $42.10) preserve open S1=$41.80 & S2=$42.15 cleanly with zero churn!
+    bot_safe = make_bot(Decimal("41.80"), strategy_config=cfg)
+    bot_safe.symbol = "SLVONUSD"
+    bot_safe.product_id = 99001
+    high_lot = PositionLot(
+        lot_id="lot_high",
+        bot_id=bot_safe.bot_id,
+        sequence_no=1,
+        environment=EnvironmentProfile.INDIA_MAINNET,
+        symbol="SLVONUSD",
+        product_id=99001,
+        contract_value=Decimal("0.1"),
+        center_before_entry_usd=Decimal("42.15"),
+        entry_price_usd=Decimal("42.10"),
+        contracts=2,
+        remaining_contracts=2,
+        target_sell_price_usd=Decimal("42.15"),
+        is_adopted=False,
+    )
+    safe_sells = build_desired_sell_slots(bot_safe, sellable_contracts=2, product=slv, preserve_existing=False, open_lots=[high_lot])
+    assert len(safe_sells) == 1
+    assert safe_sells[0].target_price_usd >= Decimal("42.15")
+
+    low_lot = PositionLot(
+        lot_id="lot_low",
+        bot_id=bot_safe.bot_id,
+        sequence_no=2,
+        environment=EnvironmentProfile.INDIA_MAINNET,
+        symbol="SLVONUSD",
+        product_id=99001,
+        contract_value=Decimal("0.1"),
+        center_before_entry_usd=Decimal("41.80"),
+        entry_price_usd=Decimal("41.75"),
+        contracts=2,
+        remaining_contracts=2,
+        target_sell_price_usd=Decimal("41.80"),
+        is_adopted=False,
+    )
+    bot_safe.center_point_usd = Decimal("41.75")
+    bot_safe.active_sell_orders = [
+        GridOrderSlot(rung_index=1, side=OrderSide.SELL, target_price_usd=Decimal("41.80"), size=2, state="open", exchange_order_id="oid_s1"),
+        GridOrderSlot(rung_index=2, side=OrderSide.SELL, target_price_usd=Decimal("42.15"), size=2, state="open", exchange_order_id="oid_s2"),
+    ]
+    mixed_preserved = build_desired_sell_slots(
+        bot_safe, sellable_contracts=4, product=slv, preserve_existing=True, open_lots=[low_lot, high_lot]
+    )
+    assert [(s.target_price_usd, s.exchange_order_id) for s in mixed_preserved] == [
+        (Decimal("41.80"), "oid_s1"),
+        (Decimal("42.15"), "oid_s2"),
+    ]

@@ -77,6 +77,7 @@ async def reconcile_bot_with_exchange(
     adapter: ExchangeAdapter,
     product: ProductSpec,
     run_startup_catchup: bool = False,
+    place_orders: bool = True,
 ) -> dict:
     """
     Reconcile active Bot state & Redis operational mirrors against Delta Exchange India Live:
@@ -476,7 +477,7 @@ async def reconcile_bot_with_exchange(
 
     # 3. Synchronize Open Orders Window (5x5 Sliding Grid)
     restored_sells = 0
-    if bot.strategy_config.strategy_mode == "RECORDED_POINT_GRID" and bot.status not in {BotStatus.STOPPED, BotStatus.WAITING_TRIGGER}:
+    if place_orders and bot.strategy_config.strategy_mode == "RECORDED_POINT_GRID" and bot.status not in {BotStatus.STOPPED, BotStatus.WAITING_TRIGGER}:
         try:
             avail_inr, _ = await adapter.get_wallet_balance_inr()
         except Exception:
@@ -513,7 +514,7 @@ async def reconcile_bot_with_exchange(
                 bot.status = BotStatus.HOLDING_ACTIVE
             else:
                 bot.status = BotStatus.ARMED_FLAT
-    elif bot.strategy_config.exit_mode == "FIXED_LIMIT_BOOK" and exch_long_qty > 0:
+    elif place_orders and bot.strategy_config.exit_mode == "FIXED_LIMIT_BOOK" and exch_long_qty > 0:
         our_ro_qty = 0
         external_ro_qty = 0
         for o in exchange_open_orders:
@@ -588,7 +589,7 @@ async def reconcile_bot_with_exchange(
 
     # 4. Run Startup Catch-Up if recovering after downtime
     catchup_promoted = False
-    if run_startup_catchup and bot.status not in {BotStatus.PAUSED, BotStatus.STOPPED}:
+    if place_orders and run_startup_catchup and bot.status not in {BotStatus.PAUSED, BotStatus.STOPPED}:
         sell_actions, catchup_evt = apply_startup_catchup(bot, open_lots, quote, None, product, now)
         for sa in sell_actions:
             lot = next((l for l in open_lots if l.lot_id == sa.lot_id), None)
