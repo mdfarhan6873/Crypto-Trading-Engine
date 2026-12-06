@@ -192,7 +192,8 @@ def build_desired_sell_slots(
 ) -> list[GridOrderSlot]:
     """
     Build up to `grid_window_size` (5) Sell limit slots strictly above Center C,
-    capped by actual sellable inventory contracts on Delta.
+    capped by actual sellable inventory contracts on Delta, and automatically
+    bridging any multi-rung gap above C or between preserved sell rungs.
     """
     if sellable_contracts <= 0 or bot.center_point_usd <= ZERO:
         return []
@@ -200,17 +201,54 @@ def build_desired_sell_slots(
     cfg = bot.strategy_config
     max_slots = max(1, min(5, cfg.grid_window_size))
     min_step = min(cfg.buy_dip_pct, cfg.sell_profit_pct)
+    max_sell_step = max(min_step, cfg.sell_profit_pct)
     slots: list[GridOrderSlot] = []
 
     if preserve_existing and bot.active_sell_orders:
+        cur = bot.center_point_usd
         for s in sorted(bot.active_sell_orders, key=lambda x: x.target_price_usd):
-            if s.target_price_usd > bot.center_point_usd:
-                ref = slots[-1].target_price_usd if slots else bot.center_point_usd
-                min_sell_sep = _min_rung_gap(ref, min_step, product.tick_size)
-                if s.target_price_usd >= ref + min_sell_sep:
-                    slots.append(s.model_copy())
             if len(slots) >= max_slots:
                 break
+            if s.target_price_usd <= cur:
+                continue
+            min_sell_sep = _min_rung_gap(cur, min_step, product.tick_size)
+            if s.target_price_usd < cur + min_sell_sep:
+                continue
+
+            # Bridge any multi-rung void (> ~1.95x step) before keeping a distant sell order
+            for _ in range(max_slots):
+                if len(slots) >= max_slots:
+                    break
+                max_gap = max(
+                    product.tick_size * Decimal("2"),
+                    ceil_to_tick(cur * max_sell_step * Decimal("1.95"), product.tick_size),
+                )
+                if (s.target_price_usd - cur) <= max_gap:
+                    break
+                step_mode = cfg.tp_mode if len(slots) == 0 else "STRICT_GROSS_PCT"
+                est_q = _step_batch_qty(bot, cur, product)
+                fill_px = _step_sell_price(bot, cur, est_q, product, tp_mode_override=step_mode)
+                if fill_px <= cur:
+                    fill_px = cur + product.tick_size
+                fill_sep = _min_rung_gap(fill_px, min_step, product.tick_size)
+                if fill_px > s.target_price_usd - fill_sep:
+                    break
+                slots.append(
+                    GridOrderSlot(
+                        rung_index=len(slots) + 1,
+                        side=OrderSide.SELL,
+                        target_price_usd=fill_px,
+                        size=max(1, _step_batch_qty(bot, fill_px, product)),
+                        state="pending",
+                    )
+                )
+                cur = fill_px
+
+            if len(slots) < max_slots:
+                min_sell_sep = _min_rung_gap(cur, min_step, product.tick_size)
+                if s.target_price_usd >= cur + min_sell_sep:
+                    slots.append(s.model_copy())
+                    cur = s.target_price_usd
 
     # Allocate inventory across existing/new rungs up to max_slots
     remaining = sellable_contracts
@@ -252,14 +290,14 @@ def build_desired_sell_slots(
 def build_desired_buy_slots(
     bot: BotDocument,
     open_lots: list[PositionLot],
-    usable_new_inr: Decimal,
+    usable_new_inr: Decimal | None,
     product: ProductSpec,
     preserve_existing: bool = True,
 ) -> list[GridOrderSlot]:
     """
     Build up to `grid_window_size` (5) Buy limit slots below Center C,
-    preserving already-open exchange buys (margin already locked on Delta) and adding new rungs
-    only while free INR budget permits.
+    preserving aligned open exchange buys while bridging any multi-rung gap below C
+    and adding new rungs only while free INR budget permits (when supplied).
     """
     if bot.center_point_usd <= ZERO:
         return []
@@ -276,16 +314,55 @@ def build_desired_buy_slots(
 
     slots: list[GridOrderSlot] = []
     if preserve_existing and bot.active_buy_orders:
+        cur = bot.center_point_usd
         for b in sorted(bot.active_buy_orders, key=lambda x: x.target_price_usd, reverse=True):
-            if b.target_price_usd < bot.center_point_usd and (
-                bot.max_buy_price_usd is None or b.target_price_usd <= bot.max_buy_price_usd
-            ):
-                ref = slots[-1].target_price_usd if slots else bot.center_point_usd
-                min_buy_sep = _min_rung_gap(ref, min_step, product.tick_size)
-                if b.target_price_usd <= ref - min_buy_sep:
-                    slots.append(b.model_copy())
             if len(slots) >= max_slots:
                 break
+            if b.target_price_usd >= cur:
+                continue
+            if bot.max_buy_price_usd is not None and b.target_price_usd > bot.max_buy_price_usd:
+                continue
+            min_buy_sep = _min_rung_gap(cur, min_step, product.tick_size)
+            if b.target_price_usd > cur - min_buy_sep:
+                continue
+
+            # Bridge any multi-rung void (> ~1.95x dip step) before keeping a distant buy order
+            for _ in range(max_slots):
+                if len(slots) >= max_slots:
+                    break
+                max_gap = max(
+                    product.tick_size * Decimal("2"),
+                    ceil_to_tick(cur * dip * Decimal("1.95"), product.tick_size),
+                )
+                if (cur - b.target_price_usd) <= max_gap:
+                    break
+                fill_px = floor_to_tick(cur * (ONE - dip), product.tick_size)
+                if fill_px <= product.tick_size or fill_px >= cur:
+                    break
+                if bot.max_buy_price_usd is not None and fill_px > bot.max_buy_price_usd:
+                    cur = fill_px
+                    continue
+                fill_sep = _min_rung_gap(fill_px, min_step, product.tick_size)
+                if fill_px < b.target_price_usd + fill_sep:
+                    break
+                slots.append(
+                    GridOrderSlot(
+                        rung_index=len(slots) + 1,
+                        side=OrderSide.BUY,
+                        target_price_usd=fill_px,
+                        size=_step_batch_qty(bot, fill_px, product),
+                        state="pending",
+                    )
+                )
+                cur = fill_px
+
+            if len(slots) < max_slots:
+                min_buy_sep = _min_rung_gap(cur, min_step, product.tick_size)
+                if b.target_price_usd <= cur - min_buy_sep and (
+                    bot.max_buy_price_usd is None or b.target_price_usd <= bot.max_buy_price_usd
+                ):
+                    slots.append(b.model_copy())
+                    cur = b.target_price_usd
 
     cur = slots[-1].target_price_usd if slots else bot.center_point_usd
     for _ in range(100):
@@ -308,6 +385,11 @@ def build_desired_buy_slots(
             )
         )
         cur = next_px
+
+    if usable_new_inr is None:
+        for idx, s in enumerate(slots, start=1):
+            s.rung_index = idx
+        return slots
 
     # Filter rungs sequentially against real funds:
     # Existing live exchange buys already have their margin locked by Delta;
@@ -406,12 +488,18 @@ def shift_window_on_buy_fill(
     )
     merged = [new_slot] + kept_sells
     bot.active_sell_orders = build_desired_sell_slots(
-        _clone_with_sells(bot, merged[:max_slots]),
+        _clone_with_sells(bot, merged),
         total_held,
         product,
         preserve_existing=True,
     )
     sync_primary_order_fields(bot)
+
+
+def _clone_with_buys(bot: BotDocument, buys: list[GridOrderSlot]) -> BotDocument:
+    cloned = bot.model_copy()
+    cloned.active_buy_orders = buys
+    return cloned
 
 
 def shift_window_on_sell_fill(
@@ -473,14 +561,27 @@ def shift_window_on_sell_fill(
             size=_step_batch_qty(bot, b1_px, product),
             state="pending",
         )
-        bot.active_buy_orders = ([new_buy] + kept_buys)[:max_slots]
+        bot.active_buy_orders = build_desired_buy_slots(
+            _clone_with_buys(bot, [new_buy] + kept_buys),
+            open_lots,
+            None,
+            product,
+            preserve_existing=True,
+        )
     else:
-        bot.active_buy_orders = [
+        filtered_buys = [
             b
             for b in sorted(bot.active_buy_orders, key=lambda x: x.target_price_usd, reverse=True)
             if b.target_price_usd < exit_price_usd
             and (bot.max_buy_price_usd is None or b.target_price_usd <= bot.max_buy_price_usd)
-        ][:max_slots]
+        ]
+        bot.active_buy_orders = build_desired_buy_slots(
+            _clone_with_buys(bot, filtered_buys),
+            open_lots,
+            None,
+            product,
+            preserve_existing=True,
+        )
 
     sync_primary_order_fields(bot)
 
@@ -1093,10 +1194,7 @@ def evaluate_tick_actions(
     if not verdict.allowed:
         if verdict.override_status is not None:
             plan.new_status = verdict.override_status
-        if verdict.reason in {
-            "ABOVE_UPPER_BUY_LIMIT",
-            "EXTREME_POSITIVE_FUNDING_FREEZE",
-        }:
+        if verdict.reason == "ABOVE_UPPER_BUY_LIMIT":
             plan.cancel_active_buy = has_active_buy
         return plan
 
@@ -1188,8 +1286,12 @@ def apply_buy_fill(
     )
     open_lots.append(lot)
 
-    # Update Center Point (cooldown removed)
-    bot.center_point_usd = fill_price_usd
+    # Update Center Point atomically only once the full order completes so partial fills never cancel/desync active rungs
+    if not is_partial:
+        bot.center_point_usd = fill_price_usd
+        bot.active_buy_client_oid = None
+        bot.active_buy_exchange_oid = None
+        bot.active_buy_order_price_usd = None
     bot.last_buy_at = now
     bot.cooldown_until = None
     bot.active_sell_trailing_peak_usd = None
@@ -1204,10 +1306,6 @@ def apply_buy_fill(
     bot.stats_inr.total_buys_executed += 1
     bot.stats_inr.total_fees_inr += fee_inr
     bot.stats_inr.total_gst_inr += gst_inr
-    if not is_partial:
-        bot.active_buy_client_oid = None
-        bot.active_buy_exchange_oid = None
-        bot.active_buy_order_price_usd = None
 
     recompute_exchange_position_summary(bot, open_lots, product)
     if cfg.strategy_mode == "RECORDED_POINT_GRID" and not is_partial:
@@ -1330,13 +1428,13 @@ def apply_recorded_grid_sell_fill(
             total_pnl_inr += lot_pnl
             modified_lots.append(lot)
 
-    bot.center_point_usd = exit_price_usd
-    bot.active_sell_trailing_peak_usd = None
     if not is_partial:
+        bot.center_point_usd = exit_price_usd
         bot.active_sell_client_oid = None
         bot.active_sell_exchange_oid = None
         bot.active_sell_order_price_usd = None
         bot.active_sell_order_size = 0
+    bot.active_sell_trailing_peak_usd = None
 
     bot.stats_inr.total_sells_completed += 1
     bot.stats_inr.total_fees_inr += fee_inr

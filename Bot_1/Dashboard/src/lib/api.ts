@@ -282,6 +282,14 @@ export const engineApi = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  refreshBotOrders: (botId: string) =>
+    apiFetch<{
+      bot: import("./types").BotDocument;
+      cancelled_orders: number;
+      placed_buys: number;
+      placed_sells: number;
+      new_center_usd: string;
+    }>(`/api/v1/bots/${botId}/refresh-orders`, { method: "POST" }),
   cancelBot: (botId: string, closePositionsAtMarket = false) =>
     apiFetch<{ bot: import("./types").BotDocument }>(`/api/v1/bots/${botId}/cancel`, {
       method: "POST",

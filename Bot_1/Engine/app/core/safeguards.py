@@ -66,19 +66,7 @@ def evaluate_buy_safeguards(
                 {"ltp": str(quote.ltp), "max_buy_price_usd": str(bot.max_buy_price_usd)},
             )
 
-    # Guard 2: Extreme 8h Funding Freeze
-    if quote.funding_rate_8h > guards.max_funding_rate_8h_pause:
-        return SafeguardVerdict(
-            False,
-            "EXTREME_POSITIVE_FUNDING_FREEZE",
-            BotStatus.FUNDING_FREEZE,
-            {
-                "funding_rate_8h": str(quote.funding_rate_8h),
-                "threshold": str(guards.max_funding_rate_8h_pause),
-            },
-        )
-
-    # Guard 3: Anti-Clustering (PROFIT_FLOOR_LOTS mode only; RECORDED_POINT_GRID centers directly on C)
+    # Guard 2: Anti-Clustering (PROFIT_FLOOR_LOTS mode only; RECORDED_POINT_GRID centers directly on C)
     if cfg.strategy_mode != "RECORDED_POINT_GRID":
         gap_threshold = effective_min_open_gap_pct(cfg.buy_dip_pct, cfg.min_open_gap_pct)
         if gap_threshold > ZERO and open_lots:

@@ -275,8 +275,9 @@ async def sync_sliding_grid_with_exchange(
         if existing is not None:
             ex_oid = str(existing.get("id") or "")
             ex_px = to_decimal(existing.get("limit_price"), ZERO)
-            ex_sz = int(Decimal(str(existing.get("unfilled_size") or existing.get("size") or 0)))
-            if ex_sz != slot.size:
+            ex_unfilled = int(Decimal(str(existing.get("unfilled_size") or existing.get("size") or 0)))
+            ex_orig_sz = int(Decimal(str(existing.get("size") or ex_unfilled or 0)))
+            if ex_orig_sz != slot.size and ex_unfilled != slot.size:
                 try:
                     await adapter.edit_order(ex_oid, bot.product_id, target_px, slot.size)
                     slot.target_price_usd = target_px
@@ -473,9 +474,10 @@ async def sync_sliding_grid_with_exchange(
 
         if existing is not None:
             ex_oid = str(existing.get("id") or "")
-            ex_sz = int(Decimal(str(existing.get("unfilled_size") or existing.get("size") or 0)))
+            ex_unfilled = int(Decimal(str(existing.get("unfilled_size") or existing.get("size") or 0)))
+            ex_orig_sz = int(Decimal(str(existing.get("size") or ex_unfilled or 0)))
             ex_px = to_decimal(existing.get("limit_price"), ZERO)
-            if ex_sz != slot.size:
+            if ex_orig_sz != slot.size and ex_unfilled != slot.size:
                 try:
                     await adapter.edit_order(ex_oid, bot.product_id, target_px, slot.size)
                     slot.target_price_usd = target_px

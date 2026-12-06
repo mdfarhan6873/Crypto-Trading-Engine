@@ -126,7 +126,8 @@ async def reconcile_bot_with_exchange(
         if fill_dt is not None and fill_dt < bot_cutoff:
             continue
 
-        coid = str(f.get("client_order_id") or "")
+        meta = f.get("meta_data") if isinstance(f.get("meta_data"), dict) else {}
+        coid = str(f.get("client_order_id") or meta.get("client_order_id") or "")
         ex_oid = str(f.get("order_id") or "")
         belongs_to_bot = coid.startswith(prefix) or (ex_oid and ex_oid in known_exch_oids)
         if not belongs_to_bot:
@@ -466,10 +467,12 @@ async def reconcile_bot_with_exchange(
     else:
         _SETTLEMENT_WAIT_SINCE.pop(bot.bot_id, None)
 
-    # Clear legacy cooldown state automatically
-    if bot.status == BotStatus.COOLDOWN_VELOCITY:
+    # Clear legacy cooldown or removed funding-freeze state automatically
+    if bot.status in {BotStatus.COOLDOWN_VELOCITY, BotStatus.FUNDING_FREEZE}:
         bot.cooldown_until = None
         bot.status = BotStatus.HOLDING_ACTIVE if exch_long_qty > 0 else BotStatus.ARMED_FLAT
+    if bot.last_safeguard_reason == "EXTREME_POSITIVE_FUNDING_FREEZE":
+        bot.last_safeguard_reason = None
 
     # 3. Synchronize Open Orders Window (5x5 Sliding Grid)
     restored_sells = 0
@@ -481,7 +484,7 @@ async def reconcile_bot_with_exchange(
         bot.margin_state_inr.wallet_available_inr = avail_inr
         above_ceiling = bot.max_buy_price_usd is not None and quote.ltp > bot.max_buy_price_usd
         allow_buys = (
-            bot.status not in {BotStatus.PAUSED, BotStatus.STOPPED, BotStatus.FUNDING_FREEZE, BotStatus.WAITING_TRIGGER}
+            bot.status not in {BotStatus.PAUSED, BotStatus.STOPPED, BotStatus.WAITING_TRIGGER}
             and not above_ceiling
         )
         grid_res = await sync_sliding_grid_with_exchange(

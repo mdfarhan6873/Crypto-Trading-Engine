@@ -87,10 +87,10 @@ def test_all_safeguards_block_unsafe_conditions():
     v2 = evaluate_buy_safeguards(bot, Decimal("89100"), 10, [], q_div, None, prod, now)
     assert not v2.allowed and v2.reason == "LTP_MARK_DIVERGENCE_BLOCK"
 
-    # 3. Extreme 8h funding freeze (>0.08%)
+    # 3. High positive 8h funding (>0.08%) does NOT pause or block buys (funding freeze removed)
     q_fund = MarketQuote(symbol="BTCUSD", ltp=Decimal("89100"), mark_price=Decimal("89100"), best_bid=Decimal("89095"), best_ask=Decimal("89100"), funding_rate_8h=Decimal("0.0012"))
     v3 = evaluate_buy_safeguards(bot, Decimal("89100"), 10, [], q_fund, None, prod, now)
-    assert not v3.allowed and v3.override_status == BotStatus.FUNDING_FREEZE
+    assert v3.allowed is True and v3.override_status is None
 
     # 4. Thin orderbook block (< 2x lot_size)
     q_ok = MarketQuote(symbol="BTCUSD", ltp=Decimal("89100"), mark_price=Decimal("89100"), best_bid=Decimal("89095"), best_ask=Decimal("89100"))

@@ -364,6 +364,7 @@ class BotOrchestrator:
         reconcile_coros = []
         for bot in bots:
             if bot.status != BotStatus.STOPPED:
+                changed_legacy = False
                 if (
                     bot.strategy_config.exit_mode != "FIXED_LIMIT_BOOK"
                     or bot.strategy_config.strategy_mode != "RECORDED_POINT_GRID"
@@ -371,6 +372,17 @@ class BotOrchestrator:
                     bot.strategy_config.strategy_mode = "RECORDED_POINT_GRID"
                     bot.strategy_config.exit_mode = "FIXED_LIMIT_BOOK"
                     bot.strategy_config.trailing_tp_callback_pct = ZERO
+                    changed_legacy = True
+                if (
+                    bot.status == BotStatus.FUNDING_FREEZE
+                    or bot.last_safeguard_reason == "EXTREME_POSITIVE_FUNDING_FREEZE"
+                ):
+                    open_lots_for_bot = await self.repo.list_lots(bot.bot_id, only_open=True)
+                    bot.status = BotStatus.HOLDING_ACTIVE if open_lots_for_bot else BotStatus.ARMED_FLAT
+                    if bot.last_safeguard_reason == "EXTREME_POSITIVE_FUNDING_FREEZE":
+                        bot.last_safeguard_reason = None
+                    changed_legacy = True
+                if changed_legacy:
                     await self.repo.save_bot(bot)
                 active_syms.add(bot.symbol)
                 reconcile_coros.append(self._reconcile_one_bot(bot, run_startup_catchup=True))
@@ -736,7 +748,8 @@ class BotOrchestrator:
         await self._reconcile_one_bot(bot, run_startup_catchup=False)
 
     async def _process_exchange_fill(self, env: EnvironmentProfile, fill: dict[str, Any]) -> None:
-        coid = str(fill.get("client_order_id") or "")
+        meta = fill.get("meta_data") if isinstance(fill.get("meta_data"), dict) else {}
+        coid = str(fill.get("client_order_id") or meta.get("client_order_id") or "")
         ex_oid = str(fill.get("order_id") or "")
         order_rec = (
             (await self.repo.get_order_by_client_id(coid) if coid else None)
@@ -808,7 +821,7 @@ class BotOrchestrator:
                     else:
                         total_held = local_held
                     allow_buys = (
-                        bot.status not in {BotStatus.PAUSED, BotStatus.STOPPED, BotStatus.UPPER_LIMIT_SELL_ONLY, BotStatus.FUNDING_FREEZE}
+                        bot.status not in {BotStatus.PAUSED, BotStatus.STOPPED, BotStatus.UPPER_LIMIT_SELL_ONLY}
                         and (bot.max_buy_price_usd is None or quote_live.ltp <= bot.max_buy_price_usd)
                     )
 
@@ -855,7 +868,8 @@ class BotOrchestrator:
         order_rec: OrderRecord | None,
         product: ProductSpec,
     ) -> bool:
-        coid = str(fill.get("client_order_id") or "")
+        meta = fill.get("meta_data") if isinstance(fill.get("meta_data"), dict) else {}
+        coid = str(fill.get("client_order_id") or meta.get("client_order_id") or "")
         ex_oid = str(fill.get("order_id") or "")
         if order_rec is None:
             order_rec = (
@@ -1075,7 +1089,6 @@ class BotOrchestrator:
                         and plan.safeguard_verdict.reason
                         in {
                             "ABOVE_UPPER_BUY_LIMIT",
-                            "EXTREME_POSITIVE_FUNDING_FREEZE",
                             "MAX_OPEN_LOTS_REACHED",
                         }
                     )

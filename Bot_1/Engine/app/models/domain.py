@@ -296,6 +296,7 @@ class ExecutionPoint(BaseModel):
         "RALLY_TRAIL",
         "ADOPTED_HOLDINGS",
         "EXTERNAL_SYNC",
+        "REFRESH_RESET_GRID",
     ]
     contracts_delta: int = 0
     net_contracts_after: int = 0

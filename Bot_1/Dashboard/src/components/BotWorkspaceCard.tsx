@@ -266,6 +266,24 @@ export function BotWorkspaceCard({
     }
   };
 
+  const handleRefreshGridOrders = async () => {
+    setBusyAction(true);
+    setActionMsg(null);
+    setActionErr(null);
+    try {
+      const res = await engineApi.refreshBotOrders(bot.bot_id);
+      setActionMsg(
+        `Refreshed ${bot.symbol} at C=${formatUsdSmart(res.new_center_usd)} · Cancelled ${res.cancelled_orders} · Placed ${res.placed_sells}S / ${res.placed_buys}B`
+      );
+      onBotUpdated();
+      if (isExpanded) await loadDetail(true);
+    } catch (err) {
+      setActionErr(err instanceof Error ? err.message : "Failed to refresh bot orders");
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
   const dipPct = (Number(bot.strategy_config.buy_dip_pct) * 100).toFixed(2);
   const sellPct = (Number(bot.strategy_config.sell_profit_pct) * 100).toFixed(2);
   const netRealized = Number(bot.stats_inr.net_realized_pnl_inr);
@@ -298,6 +316,15 @@ export function BotWorkspaceCard({
         <div className="flex flex-wrap items-center gap-1.5 text-xs">
           {bot.status !== "STOPPED" && (
             <>
+              <button
+                onClick={handleRefreshGridOrders}
+                disabled={busyAction}
+                title="Cancel all active orders on Delta and re-place fresh Buy/Sell grid at current live price"
+                className="flex items-center gap-1 rounded border border-sky-400/40 bg-sky-500/20 px-2 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/30 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${busyAction ? "animate-spin" : ""}`} />
+                Refresh
+              </button>
               <button
                 onClick={handlePauseResume}
                 disabled={busyAction}
@@ -532,10 +559,12 @@ export function BotWorkspaceCard({
                 <Plus className="h-3.5 w-3.5 text-emerald-600" /> Add Position Margin (₹)
               </button>
               <button
-                onClick={() => loadDetail(false)}
-                className="flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-50"
+                onClick={handleRefreshGridOrders}
+                disabled={busyAction}
+                title="Cancel all active orders and place fresh Buy/Sell grid around current live price"
+                className="flex items-center gap-1 rounded border border-sky-200 bg-sky-50 px-2.5 py-1 font-medium text-sky-700 hover:bg-sky-100 disabled:opacity-50"
               >
-                <RefreshCw className={`h-3 w-3 ${loadingDetail ? "animate-spin" : ""}`} /> Refresh Orders
+                <RefreshCw className={`h-3 w-3 ${busyAction ? "animate-spin" : ""}`} /> Refresh Orders
               </button>
             </div>
           )}

@@ -748,3 +748,83 @@ def test_exact_eth_and_btc_dip_jump_tick_calculations_and_fee_buffer():
     )
     assert gross_inr > net_inr
     assert net_inr >= (entry_notional_inr * Decimal("0.0015")).quantize(Decimal("0.01"))
+
+
+def test_gap_auto_heal_and_partial_fill_center_preservation():
+    """Verify 7x-8x buy/sell gaps auto-heal around C and partial fills do not shift C early."""
+    from app.models.domain import GridOrderSlot, OrderSide
+
+    slv = ProductSpec(
+        product_id=99001,
+        symbol="SLVONUSD",
+        tick_size=Decimal("0.01"),
+        contract_value=Decimal("0.1"),
+    )
+    cfg = StrategyConfig(
+        strategy_mode="RECORDED_POINT_GRID",
+        exit_mode="FIXED_LIMIT_BOOK",
+        buy_dip_pct=Decimal("0.001"),
+        sell_profit_pct=Decimal("0.001"),
+        tp_mode="STRICT_GROSS_PCT",
+        order_size_mode="CONTRACTS",
+        order_size_value=Decimal("2"),
+        leverage=1,
+        grid_window_size=5,
+    )
+    bot = make_bot(Decimal("41.83"), strategy_config=cfg)
+    bot.symbol = "SLVONUSD"
+    bot.product_id = 99001
+
+    # 1. Simulate the exact SLVONUSD 7x sell gap (C=$41.83 while S1..S5 stuck at $42.18..$42.38)
+    bot.active_sell_orders = [
+        GridOrderSlot(rung_index=i + 1, side=OrderSide.SELL, target_price_usd=px, size=2, state="open")
+        for i, px in enumerate(
+            [Decimal("42.18"), Decimal("42.23"), Decimal("42.28"), Decimal("42.33"), Decimal("42.38")]
+        )
+    ]
+    healed_sells = build_desired_sell_slots(bot, sellable_contracts=39, product=slv, preserve_existing=True)
+    assert [s.target_price_usd for s in healed_sells] == [
+        Decimal("41.88"),
+        Decimal("41.93"),
+        Decimal("41.98"),
+        Decimal("42.03"),
+        Decimal("42.08"),
+    ]
+
+    # 2. Mirror buy gap when C jumped to $42.18 while buys stayed down at $41.78..$41.58
+    bot.center_point_usd = Decimal("42.18")
+    bot.active_buy_orders = [
+        GridOrderSlot(rung_index=i + 1, side=OrderSide.BUY, target_price_usd=px, size=2, state="open")
+        for i, px in enumerate(
+            [Decimal("41.78"), Decimal("41.73"), Decimal("41.68"), Decimal("41.63"), Decimal("41.58")]
+        )
+    ]
+    healed_buys = build_desired_buy_slots(bot, [], Decimal("100000"), slv, preserve_existing=True)
+    assert [b.target_price_usd for b in healed_buys] == [
+        Decimal("42.13"),
+        Decimal("42.08"),
+        Decimal("42.03"),
+        Decimal("41.98"),
+        Decimal("41.93"),
+    ]
+
+    # 3. Partial fill (1/2 cts) must keep C unchanged until the full buy completes so open order isn't cancelled
+    bot_p = make_bot(Decimal("41.88"), strategy_config=cfg)
+    bot_p.symbol = "SLVONUSD"
+    bot_p.product_id = 99001
+    lots_p: list[PositionLot] = []
+    now = datetime(2026, 12, 6, 4, 0, tzinfo=timezone.utc)
+    q_p = MarketQuote(symbol="SLVONUSD", ltp=Decimal("41.83"), mark_price=Decimal("41.83"), best_bid=Decimal("41.82"), best_ask=Decimal("41.83"))
+    bot_p.active_buy_orders = build_desired_buy_slots(bot_p, lots_p, Decimal("100000"), slv, preserve_existing=False)
+    bot_p.active_sell_orders = build_desired_sell_slots(bot_p, 10, slv, preserve_existing=False)
+    assert bot_p.active_buy_orders[0].target_price_usd == Decimal("41.83")
+
+    apply_buy_fill(bot_p, lots_p, Decimal("41.83"), 1, Decimal("0"), Decimal("0"), slv, q_p, "oid_p", "coid_p", now, is_partial=True)
+    assert bot_p.center_point_usd == Decimal("41.88")
+    still_buys = build_desired_buy_slots(bot_p, lots_p, Decimal("100000"), slv, preserve_existing=True)
+    assert still_buys[0].target_price_usd == Decimal("41.83")
+
+    apply_buy_fill(bot_p, lots_p, Decimal("41.83"), 1, Decimal("0"), Decimal("0"), slv, q_p, "oid_p", "coid_p", now + timedelta(seconds=1), is_partial=False)
+    assert bot_p.center_point_usd == Decimal("41.83")
+    assert bot_p.active_sell_orders[0].target_price_usd == Decimal("41.88")
+    assert bot_p.active_buy_orders[0].target_price_usd == Decimal("41.78")

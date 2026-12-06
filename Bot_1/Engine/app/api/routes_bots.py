@@ -24,12 +24,18 @@ from app.core.center_engine import (
     sync_primary_order_fields,
 )
 from app.core.dip_simulator import simulate_dip_ladder
-from app.core.grid_sync import _cancel_orders_parallel, build_client_order_id, cancel_all_grid_orders
+from app.core.grid_sync import (
+    _cancel_orders_parallel,
+    build_client_order_id,
+    cancel_all_grid_orders,
+    sync_sliding_grid_with_exchange,
+)
 from app.core.reconciler import bot_order_prefix, reconcile_bot_with_exchange
 from app.models.domain import (
     BotDocument,
     BotStatus,
     EnvironmentProfile,
+    ExecutionPoint,
     MarketQuote,
     StrategyConfig,
     SystemEvent,
@@ -642,6 +648,165 @@ async def adjust_params(request: Request, bot_id: str, payload: AdjustParamsRequ
                 await orch.repo.save_bot(bot)
     await orch.broadcast({"event": "bot_status_changed", "data": {"bot_id": bot_id}})
     return json_safe({"bot": bot})
+
+
+@router.post("/{bot_id}/refresh-orders")
+async def refresh_bot_orders(request: Request, bot_id: str) -> dict:
+    """
+    Cancel every active bot order on Delta Exchange, reset Center Point C to current live market price,
+    and immediately place a fresh clean SxS sliding grid around the new Center Point.
+    """
+    orch = request.app.state.orchestrator
+    bot = await orch.repo.get_bot(bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="Bot not found")
+    if bot.status == BotStatus.STOPPED:
+        raise HTTPException(status_code=400, detail="Cannot refresh orders on a stopped bot")
+
+    product = orch.products.get(bot.symbol)
+    if product is None:
+        raise HTTPException(status_code=404, detail=f"Unknown symbol: {bot.symbol}")
+
+    now = datetime.now(timezone.utc)
+    async with orch._get_bot_lock(bot_id):
+        adapter = await orch.get_adapter(bot.environment)
+        cancelled_orders = await cancel_all_grid_orders(bot, adapter, repo=None)
+        bot.last_safeguard_reason = None
+        bot.cooldown_until = None
+        bot.active_sell_trailing_peak_usd = None
+
+        orch.invalidate_wallet_cache(bot.environment)
+        quote_res, oo_res, pos_res, wallet_res = await asyncio.gather(
+            adapter.get_ticker(bot.symbol),
+            adapter.get_open_orders(product_id=bot.product_id),
+            adapter.get_position(product_id=bot.product_id),
+            orch.get_cached_wallet_balance_inr(bot.environment, adapter, force=True),
+            return_exceptions=True,
+        )
+
+        quote = (
+            quote_res
+            if isinstance(quote_res, MarketQuote)
+            else (orch.quotes.get(bot.symbol) or MarketQuote(
+                symbol=bot.symbol,
+                ltp=bot.last_observed_ltp_usd or bot.center_point_usd,
+                mark_price=bot.last_observed_ltp_usd or bot.center_point_usd,
+                best_bid=bot.last_observed_ltp_usd or bot.center_point_usd,
+                best_ask=bot.last_observed_ltp_usd or bot.center_point_usd,
+            ))
+        )
+        raw_open_orders = oo_res if isinstance(oo_res, list) else []
+        exchange_open_orders = [
+            o
+            for o in raw_open_orders
+            if o.get("product_id") is None or int(o["product_id"]) == bot.product_id
+        ]
+        avail_inr = wallet_res[0] if isinstance(wallet_res, tuple) else bot.margin_state_inr.wallet_available_inr
+        bot.margin_state_inr.wallet_available_inr = avail_inr
+
+        live_ltp = quote.ltp if quote.ltp > ZERO else (bot.last_observed_ltp_usd or bot.center_point_usd)
+        prev_center = bot.center_point_usd
+        bot.center_point_usd = live_ltp
+        bot.last_observed_ltp_usd = live_ltp
+        bot.last_best_bid_usd = quote.best_bid
+        bot.last_best_ask_usd = quote.best_ask
+
+        open_lots = await orch.repo.list_lots(bot_id, only_open=True)
+        local_held = sum(l.remaining_contracts for l in open_lots if l.remaining_contracts > 0)
+        exch_held = (
+            max(0, int(Decimal(str(pos_res.get("size", 0)))))
+            if isinstance(pos_res, dict)
+            else local_held
+        )
+
+        above_ceiling = bot.max_buy_price_usd is not None and live_ltp > bot.max_buy_price_usd
+        allow_buys = (bot.status != BotStatus.PAUSED) and (not above_ceiling)
+
+        async def _fresh_wallet() -> Decimal:
+            try:
+                av, _ = await orch.get_cached_wallet_balance_inr(bot.environment, adapter, force=True)
+                bot.margin_state_inr.wallet_available_inr = av
+                return av
+            except Exception:
+                return bot.margin_state_inr.wallet_available_inr
+
+        grid_res = await sync_sliding_grid_with_exchange(
+            bot=bot,
+            open_lots=open_lots,
+            repo=orch.repo,
+            adapter=adapter,
+            product=product,
+            quote=quote,
+            book=orch.orderbooks.get(bot.symbol),
+            exchange_open_orders=exchange_open_orders,
+            exch_long_qty=exch_held,
+            wallet_avail_inr=avail_inr,
+            now=now,
+            allow_buys=allow_buys,
+            force_sell_first=False,
+            immediate_fill_cb=lambda f, o: orch._process_exchange_fill_locked(
+                bot.environment, f, bot, open_lots, o, product
+            ),
+            wallet_lock=orch.wallet_margin_lock,
+            fresh_wallet_cb=_fresh_wallet,
+        )
+
+        bot.margin_state_inr.funds_exhausted = grid_res["funds_exhausted"]
+        if bot.status != BotStatus.PAUSED:
+            if above_ceiling:
+                bot.status = BotStatus.UPPER_LIMIT_SELL_ONLY
+            elif grid_res["funds_exhausted"] and not bot.active_buy_orders:
+                bot.status = BotStatus.FUNDS_EXHAUSTED_HOLDING
+            elif exch_held > 0:
+                bot.status = BotStatus.HOLDING_ACTIVE
+            else:
+                bot.status = BotStatus.ARMED_FLAT
+
+        recompute_exchange_position_summary(bot, open_lots, product)
+        bot.next_buy_price_usd = compute_next_buy_price(bot, open_lots, product.tick_size)
+        bot.next_sell_price_usd = compute_next_sell_price(bot, open_lots, product)
+        bot.updated_at = now
+        await orch.repo.save_bot(bot)
+
+        await orch.repo.add_execution_point(
+            ExecutionPoint(
+                event_id=f"exec_{uuid4().hex[:10]}",
+                bot_id=bot.bot_id,
+                action="REFRESH_RESET_GRID",
+                contracts_delta=0,
+                net_contracts_after=exch_held,
+                execution_price_usd=live_ltp,
+                prev_center_usd=prev_center,
+                new_center_usd=bot.center_point_usd,
+                next_buy_after_usd=bot.next_buy_price_usd,
+                next_sell_after_usd=bot.next_sell_price_usd,
+                executed_at=now,
+            )
+        )
+        await orch.repo.log_event(
+            SystemEvent(
+                event_id=f"evt_{uuid4().hex[:10]}",
+                severity="INFO",
+                category="BOT_REFRESH_GRID",
+                bot_id=bot_id,
+                message=(
+                    f"Refreshed grid around live LTP {live_ltp} (prev C={prev_center}): "
+                    f"cancelled {cancelled_orders}, placed {grid_res['placed_sells']}S / {grid_res['placed_buys']}B."
+                ),
+            )
+        )
+
+    orch.invalidate_wallet_cache(bot.environment)
+    await orch.broadcast({"event": "bot_status_changed", "data": {"bot_id": bot_id}})
+    return json_safe(
+        {
+            "bot": bot,
+            "cancelled_orders": cancelled_orders,
+            "placed_buys": grid_res["placed_buys"],
+            "placed_sells": grid_res["placed_sells"],
+            "new_center_usd": bot.center_point_usd,
+        }
+    )
 
 
 async def _stop_bot_impl(request: Request, bot_id: str, payload: CancelBotRequest) -> dict:

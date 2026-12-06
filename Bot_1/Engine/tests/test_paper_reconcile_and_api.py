@@ -1478,3 +1478,126 @@ def test_dashboard_bearer_auth_http_ws_and_cors_trailing_slash(tmp_path, monkeyp
 
         with client.websocket_connect("/api/v1/stream?token=secret_tok_99"):
             pass
+
+
+def test_refresh_orders_cancels_all_recenters_at_live_ltp_and_clears_funding_freeze(tmp_path, monkeypatch):
+    import app.config as cfg_mod
+    from app.models.domain import GridOrderSlot, OrderSide
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("REDIS_URL=redis://127.0.0.1:6379/0\n", encoding="utf-8")
+    monkeypatch.setattr(cfg_mod, "ENV_FILE_PATH", env_file)
+    monkeypatch.setattr(cfg_mod.settings, "dashboard_auth_token", "")
+
+    async def noop_connect(self):
+        self.connected = False
+
+    async def noop_ws_start(self):
+        return None
+
+    async def fake_products(self):
+        return []
+
+    monkeypatch.setattr(RedisManager, "connect", noop_connect)
+    monkeypatch.setattr("app.adapters.delta_ws.DeltaWebSocketManager.start", noop_ws_start)
+    monkeypatch.setattr("app.adapters.delta_rest.DeltaRestAdapter.get_products", fake_products)
+
+    with TestClient(app) as client:
+        api_orch = app.state.orchestrator
+        adapter = FakeDeltaExchangeAdapter(initial_wallet_inr=Decimal("300000"))
+        adapter.positions[3136] = {"size": 10, "entry_price": Decimal("1700.00"), "margin_inr": Decimal("5000")}
+        adapter.update_market_quote(
+            MarketQuote(
+                symbol="ETHUSD",
+                ltp=Decimal("1710.00"),
+                mark_price=Decimal("1710.00"),
+                best_bid=Decimal("1709.95"),
+                best_ask=Decimal("1710.00"),
+                funding_rate_8h=Decimal("0.0025"),
+            )
+        )
+        api_orch.rest_adapters[EnvironmentProfile.INDIA_MAINNET] = adapter
+
+        res_create = client.post(
+            "/api/v1/bots",
+            json={
+                "name": "ETH Refresh & Unfreeze Test",
+                "symbol": "ETHUSD",
+                "environment": "INDIA_MAINNET",
+                "ltp_source": "MANUAL_START_LTP",
+                "manual_start_ltp_usd": "1710.00",
+                "strategy_config": {
+                    "strategy_mode": "RECORDED_POINT_GRID",
+                    "exit_mode": "FIXED_LIMIT_BOOK",
+                    "buy_dip_pct": "0.005",
+                    "sell_profit_pct": "0.005",
+                    "tp_mode": "STRICT_GROSS_PCT",
+                    "order_size_mode": "CONTRACTS",
+                    "order_size_value": "1",
+                    "leverage": 1,
+                    "grid_window_size": 5,
+                },
+            },
+        )
+        assert res_create.status_code == 200
+        bot_doc = res_create.json()["bot"]
+        bid = bot_doc["bot_id"]
+
+        # 1. High funding_rate_8h (0.25% > old 0.08% cap) MUST NOT freeze buys anymore
+        assert bot_doc["status"] == "HOLDING_ACTIVE"
+        assert bot_doc["last_safeguard_reason"] is None
+        assert len(bot_doc["active_buy_orders"]) == 5
+
+        # 2. Simulate legacy FUNDING_FREEZE persisted state + wide sell gap -> reconcile auto-recovers cleanly
+        import asyncio
+
+        async def _inject_legacy_freeze_and_gap():
+            b = await api_orch.repo.get_bot(bid)
+            assert b is not None
+            b.status = BotStatus.FUNDING_FREEZE
+            b.last_safeguard_reason = "EXTREME_POSITIVE_FUNDING_FREEZE"
+            b.active_sell_orders = [
+                GridOrderSlot(rung_index=1, side=OrderSide.SELL, target_price_usd=Decimal("1760.00"), size=1, state="open"),
+            ]
+            await api_orch.repo.save_bot(b)
+            prod = api_orch.products["ETHUSD"]
+            await reconcile_bot_with_exchange(b, api_orch.repo, adapter, prod, run_startup_catchup=False)
+            return await api_orch.repo.get_bot(bid)
+
+        healed_bot = asyncio.run(_inject_legacy_freeze_and_gap())
+        assert healed_bot is not None
+        assert healed_bot.status == BotStatus.HOLDING_ACTIVE
+        assert healed_bot.last_safeguard_reason is None
+        assert healed_bot.active_sell_orders[0].target_price_usd == Decimal("1718.55")
+
+        # 3. Live market moves to $1725.00; POST /refresh-orders cancels all old open orders & re-centers C = $1725.00
+        old_oids = {oid for oid, o in adapter.open_orders.items() if o.state == "open"}
+        assert len(old_oids) == 10
+        adapter.update_market_quote(
+            MarketQuote(
+                symbol="ETHUSD",
+                ltp=Decimal("1725.00"),
+                mark_price=Decimal("1725.00"),
+                best_bid=Decimal("1724.95"),
+                best_ask=Decimal("1725.00"),
+                funding_rate_8h=Decimal("0.0025"),
+            )
+        )
+        res_ref = client.post(f"/api/v1/bots/{bid}/refresh-orders")
+        assert res_ref.status_code == 200
+        body = res_ref.json()
+        assert Decimal(body["new_center_usd"]) == Decimal("1725.00")
+        assert Decimal(body["bot"]["center_point_usd"]) == Decimal("1725.00")
+        assert body["cancelled_orders"] >= len(old_oids)
+        assert body["placed_buys"] == 5
+        assert body["placed_sells"] == 5
+        # Every previously open order was cancelled and replaced with 10 fresh orders around $1725.00
+        current_open_oids = {oid for oid, o in adapter.open_orders.items() if o.state == "open"}
+        assert len(current_open_oids) == 10
+        assert old_oids.isdisjoint(current_open_oids)
+        assert Decimal(body["bot"]["next_buy_price_usd"]) == Decimal("1716.35")
+        assert Decimal(body["bot"]["next_sell_price_usd"]) == Decimal("1733.65")
+
+        res_det = client.get(f"/api/v1/bots/{bid}")
+        assert res_det.status_code == 200
+        assert any(ep["action"] == "REFRESH_RESET_GRID" for ep in res_det.json()["execution_points"])
