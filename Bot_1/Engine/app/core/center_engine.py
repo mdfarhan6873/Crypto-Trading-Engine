@@ -201,7 +201,7 @@ def _non_adopted_slice_min_price(
         return None
     ordered = sorted(
         (l for l in open_lots if l.remaining_contracts > 0),
-        key=lambda l: (1 if l.is_adopted else 0, l.entry_price_usd, -l.sequence_no),
+        key=lambda l: (l.entry_price_usd, 1 if l.is_adopted else 0, -l.sequence_no),
     )
     skip = max(0, offset_contracts)
     rem = slot_qty
@@ -1541,10 +1541,10 @@ def apply_recorded_grid_sell_fill(
     total_sold = 0
     total_pnl_inr = ZERO
 
-    # Prefer closing non-adopted lowest-entry lots first so dip-then-jump captures profit first
+    # Close lowest-entry holdings first (breaking ties with non-adopted) so cheap inventory keeps S1..S5 tight around C
     ordered = sorted(
         (l for l in open_lots if l.remaining_contracts > 0),
-        key=lambda l: (1 if l.is_adopted else 0, l.entry_price_usd, -l.sequence_no),
+        key=lambda l: (l.entry_price_usd, 1 if l.is_adopted else 0, -l.sequence_no),
     )
     for lot in ordered:
         if remaining_to_sell <= 0:

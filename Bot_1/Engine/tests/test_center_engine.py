@@ -880,3 +880,83 @@ def test_gap_auto_heal_and_partial_fill_center_preservation():
         (Decimal("41.80"), "oid_s1"),
         (Decimal("42.15"), "oid_s2"),
     ]
+
+    # 5. Mixed cheap adopted lots ($3,731) + expensive bot-bought lot ($3,776.50) at C=$3,756.82 (XAUTUSD regression):
+    #    Lowest-entry lot closes first so S1..S5 start cleanly at $3,760.58 (no 6x gap at $3,780.34),
+    #    while the $3,776.50 bot-bought lot remains profit-protected >= $3,780.28 when only high cost lots remain.
+    xaut = ProductSpec(
+        product_id=99002,
+        symbol="XAUTUSD",
+        tick_size=Decimal("0.01"),
+        contract_value=Decimal("0.001"),
+    )
+    x_cfg = StrategyConfig(
+        strategy_mode="RECORDED_POINT_GRID",
+        exit_mode="FIXED_LIMIT_BOOK",
+        buy_dip_pct=Decimal("0.001"),
+        sell_profit_pct=Decimal("0.001"),
+        tp_mode="STRICT_GROSS_PCT",
+        order_size_mode="CONTRACTS",
+        order_size_value=Decimal("2"),
+        leverage=1,
+        grid_window_size=5,
+    )
+    bot_x = make_bot(Decimal("3756.82"), strategy_config=x_cfg)
+    bot_x.symbol = "XAUTUSD"
+    bot_x.product_id = 99002
+    x_lots = [
+        PositionLot(
+            lot_id=f"x_ad_{i}",
+            bot_id=bot_x.bot_id,
+            sequence_no=i + 1,
+            environment=EnvironmentProfile.INDIA_MAINNET,
+            symbol="XAUTUSD",
+            product_id=99002,
+            contract_value=Decimal("0.001"),
+            center_before_entry_usd=Decimal("3731.00"),
+            entry_price_usd=Decimal("3731.00"),
+            contracts=2,
+            remaining_contracts=2,
+            target_sell_price_usd=Decimal("3734.74"),
+            is_adopted=True,
+        )
+        for i in range(5)
+    ] + [
+        PositionLot(
+            lot_id="x_bot_high",
+            bot_id=bot_x.bot_id,
+            sequence_no=50,
+            environment=EnvironmentProfile.INDIA_MAINNET,
+            symbol="XAUTUSD",
+            product_id=99002,
+            contract_value=Decimal("0.001"),
+            center_before_entry_usd=Decimal("3780.30"),
+            entry_price_usd=Decimal("3776.50"),
+            contracts=2,
+            remaining_contracts=2,
+            target_sell_price_usd=Decimal("3780.28"),
+            is_adopted=False,
+        )
+    ]
+    tight_sells = build_desired_sell_slots(bot_x, sellable_contracts=12, product=xaut, preserve_existing=False, open_lots=x_lots)
+    assert [s.target_price_usd for s in tight_sells] == [
+        Decimal("3760.58"),
+        Decimal("3764.35"),
+        Decimal("3768.12"),
+        Decimal("3771.89"),
+        Decimal("3775.67"),
+    ]
+    closed_lots, sell_ep = apply_recorded_grid_sell_fill(
+        bot_x, x_lots, Decimal("3760.58"), 2, Decimal("0"), Decimal("0"), xaut, now, is_partial=False
+    )
+    assert all(l.is_adopted for l in closed_lots)
+    assert sell_ep.net_pnl_inr > Decimal("0")
+    assert next(l for l in x_lots if l.lot_id == "x_bot_high").remaining_contracts == 2
+    high_only_sells = build_desired_sell_slots(
+        bot_x,
+        sellable_contracts=2,
+        product=xaut,
+        preserve_existing=False,
+        open_lots=[l for l in x_lots if l.lot_id == "x_bot_high"],
+    )
+    assert high_only_sells[0].target_price_usd >= Decimal("3780.28")
