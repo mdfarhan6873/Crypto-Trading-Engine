@@ -9,6 +9,7 @@ export type BotStatus =
   | "FUNDS_EXHAUSTED_HOLDING"
   | "UPPER_LIMIT_SELL_ONLY"
   | "PAUSED"
+  | "CONTRACT_SIZE_HALTED"
   | "STOPPED";
 
 export interface ProductSpec {
@@ -172,6 +173,7 @@ export interface BotDocument {
   environment: EnvironmentProfile;
   symbol: string;
   product_id: number;
+  contract_value?: string | null;
   inr_conversion_rate: string;
   status: BotStatus;
   ltp_source: "AUTO_LIVE" | "MANUAL_START_LTP";
@@ -302,4 +304,7 @@ export interface AccountOverview {
   };
   holdings: ExchangeHoldingItem[];
   holdings_count: number;
+  realized_24h_pnl_inr?: string;
+  realized_24h_trades_count?: number;
+  overall_realized_pnl_inr?: string;
 }

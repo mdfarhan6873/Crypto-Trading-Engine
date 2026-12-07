@@ -156,9 +156,9 @@ export function BotWorkspaceCard({
     setActionMsg(null);
     setActionErr(null);
     try {
-      if (bot.status === "PAUSED") {
+      if (bot.status === "PAUSED" || bot.status === "CONTRACT_SIZE_HALTED") {
         await engineApi.resumeBot(bot.bot_id);
-        setActionMsg("Bot resumed");
+        setActionMsg(bot.status === "CONTRACT_SIZE_HALTED" ? "Contract size acknowledged & bot restarted" : "Bot resumed");
       } else {
         await engineApi.pauseBot(bot.bot_id);
         setActionMsg("New buys paused (open sells stay active)");
@@ -316,26 +316,28 @@ export function BotWorkspaceCard({
         <div className="flex flex-wrap items-center gap-1.5 text-xs">
           {bot.status !== "STOPPED" && (
             <>
-              <button
-                onClick={handleRefreshGridOrders}
-                disabled={busyAction}
-                title="Cancel all active orders on Delta and re-place fresh Buy/Sell grid at current live price"
-                className="flex items-center gap-1 rounded border border-sky-400/40 bg-sky-500/20 px-2 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/30 disabled:opacity-50"
-              >
-                <RefreshCw className={`h-3 w-3 ${busyAction ? "animate-spin" : ""}`} />
-                Refresh
-              </button>
+              {bot.status !== "CONTRACT_SIZE_HALTED" && (
+                <button
+                  onClick={handleRefreshGridOrders}
+                  disabled={busyAction}
+                  title="Cancel all active orders on Delta and re-place fresh Buy/Sell grid at current live price"
+                  className="flex items-center gap-1 rounded border border-sky-400/40 bg-sky-500/20 px-2 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/30 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3 w-3 ${busyAction ? "animate-spin" : ""}`} />
+                  Refresh
+                </button>
+              )}
               <button
                 onClick={handlePauseResume}
                 disabled={busyAction}
                 className="flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
               >
-                {bot.status === "PAUSED" ? (
+                {bot.status === "PAUSED" || bot.status === "CONTRACT_SIZE_HALTED" ? (
                   <Play className="h-3 w-3 text-emerald-400" />
                 ) : (
                   <Pause className="h-3 w-3 text-amber-400" />
                 )}
-                {bot.status === "PAUSED" ? "Resume" : "Pause"}
+                {bot.status === "CONTRACT_SIZE_HALTED" ? "Restart" : bot.status === "PAUSED" ? "Resume" : "Pause"}
               </button>
               <button
                 onClick={() => setConfirmAction(confirmAction === "stop" ? null : "stop")}
@@ -558,14 +560,16 @@ export function BotWorkspaceCard({
               >
                 <Plus className="h-3.5 w-3.5 text-emerald-600" /> Add Position Margin (₹)
               </button>
-              <button
-                onClick={handleRefreshGridOrders}
-                disabled={busyAction}
-                title="Cancel all active orders and place fresh Buy/Sell grid around current live price"
-                className="flex items-center gap-1 rounded border border-sky-200 bg-sky-50 px-2.5 py-1 font-medium text-sky-700 hover:bg-sky-100 disabled:opacity-50"
-              >
-                <RefreshCw className={`h-3 w-3 ${busyAction ? "animate-spin" : ""}`} /> Refresh Orders
-              </button>
+              {bot.status !== "CONTRACT_SIZE_HALTED" && (
+                <button
+                  onClick={handleRefreshGridOrders}
+                  disabled={busyAction}
+                  title="Cancel all active orders and place fresh Buy/Sell grid around current live price"
+                  className="flex items-center gap-1 rounded border border-sky-200 bg-sky-50 px-2.5 py-1 font-medium text-sky-700 hover:bg-sky-100 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3 w-3 ${busyAction ? "animate-spin" : ""}`} /> Refresh Orders
+                </button>
+              )}
             </div>
           )}
 

@@ -30,17 +30,25 @@ from app.core.grid_sync import (
     cancel_all_grid_orders,
     sync_sliding_grid_with_exchange,
 )
-from app.core.reconciler import bot_order_prefix, reconcile_bot_with_exchange
+from app.core.reconciler import (
+    acknowledge_contract_size_change,
+    bot_order_prefix,
+    ensure_bot_contract_size_safe,
+    fetch_live_products,
+    fetch_live_ticker,
+    reconcile_bot_with_exchange,
+)
 from app.models.domain import (
     BotDocument,
     BotStatus,
     EnvironmentProfile,
     ExecutionPoint,
     MarketQuote,
+    ProductSpec,
     StrategyConfig,
     SystemEvent,
 )
-from app.utils.decimal_math import ZERO, to_decimal
+from app.utils.decimal_math import ZERO, effective_market_price, to_decimal
 
 router = APIRouter(prefix="/api/v1/bots", tags=["bots"], dependencies=[Depends(require_api_auth)])
 
@@ -222,8 +230,13 @@ async def create_bot(request: Request, payload: CreateBotRequest) -> dict:
     if payload.ltp_source == "MANUAL_START_LTP" and payload.manual_start_ltp_usd:
         start_ltp = to_decimal(payload.manual_start_ltp_usd)
     else:
-        quote = orch.quotes_by_env.get((payload.environment, payload.symbol)) or await adapter.get_ticker(payload.symbol)
-        start_ltp = quote.ltp
+        try:
+            quote = await fetch_live_ticker(adapter, payload.symbol)
+        except Exception:
+            quote = orch.quotes_by_env.get((payload.environment, payload.symbol))
+            if quote is None:
+                raise
+        start_ltp = effective_market_price(quote, product.tick_size) or quote.ltp
 
     trigger_px = to_decimal(payload.trigger_start_price_usd) if payload.trigger_start_price_usd else None
     max_buy = to_decimal(payload.max_buy_price_usd) if payload.max_buy_price_usd else None
@@ -244,6 +257,7 @@ async def create_bot(request: Request, payload: CreateBotRequest) -> dict:
         environment=payload.environment,
         symbol=payload.symbol,
         product_id=product.product_id,
+        contract_value=product.contract_value,
         status=status,
         ltp_source="MANUAL_START_LTP" if payload.ltp_source == "MANUAL_START_LTP" else "AUTO_LIVE",
         initial_start_ltp_usd=start_ltp,
@@ -489,6 +503,19 @@ async def cancel_exchange_order(request: Request, bot_id: str, order_id: str) ->
     return json_safe({"cancelled_order_id": order_id, "bot": bot})
 
 
+async def _resolve_latest_product(orch: Any, adapter: Any, symbol: str) -> ProductSpec | None:
+    """Refresh uncached product specs best-effort so live `contract_value` changes are caught right away."""
+    try:
+        products = await fetch_live_products(adapter)
+        if products:
+            for p in products:
+                orch.products[p.symbol] = p
+            await orch.repo.upsert_products(products)
+    except Exception:
+        pass
+    return orch.products.get(symbol)
+
+
 async def _cancel_active_bot_orders(adapter: Any, bot: BotDocument) -> None:
     """Cancel every resting buy/sell order across all 5x5 rungs + legacy OIDs."""
     await cancel_all_grid_orders(bot, adapter, repo=None)
@@ -500,6 +527,8 @@ async def pause_bot(request: Request, bot_id: str) -> dict:
     bot = await orch.repo.get_bot(bot_id)
     if not bot:
         raise HTTPException(status_code=404, detail="Bot not found")
+    if bot.status == BotStatus.CONTRACT_SIZE_HALTED:
+        return json_safe({"bot": bot})
     async with orch._get_bot_lock(bot_id):
         adapter = await orch.get_adapter(bot.environment)
         prefix = bot_order_prefix(bot.bot_id)
@@ -533,12 +562,15 @@ async def resume_bot(request: Request, bot_id: str) -> dict:
     bot = await orch.repo.get_bot(bot_id)
     if not bot:
         raise HTTPException(status_code=404, detail="Bot not found")
-    product = orch.products.get(bot.symbol)
     async with orch._get_bot_lock(bot_id):
+        adapter = await orch.get_adapter(bot.environment)
+        product = await _resolve_latest_product(orch, adapter, bot.symbol)
         lots = await orch.repo.list_lots(bot_id, only_open=True)
+        now = datetime.now(timezone.utc)
+        await acknowledge_contract_size_change(bot, lots, orch.repo, product, now)
         bot.cooldown_until = None
         bot.status = BotStatus.HOLDING_ACTIVE if lots else BotStatus.ARMED_FLAT
-        bot.updated_at = datetime.now(timezone.utc)
+        bot.updated_at = now
         await orch.repo.save_bot(bot)
         try:
             ws_mgr = await orch._ensure_ws_started(bot.environment, extra_symbols={bot.symbol})
@@ -547,7 +579,6 @@ async def resume_bot(request: Request, bot_id: str) -> dict:
             pass
         if product is not None:
             try:
-                adapter = await orch.get_adapter(bot.environment)
                 await reconcile_bot_with_exchange(bot, orch.repo, adapter, product, run_startup_catchup=False)
                 latest = await orch.repo.get_bot(bot_id)
                 if latest is not None:
@@ -594,9 +625,14 @@ async def adjust_params(request: Request, bot_id: str, payload: AdjustParamsRequ
     bot = await orch.repo.get_bot(bot_id)
     if not bot:
         raise HTTPException(status_code=404, detail="Bot not found")
-    product = orch.products.get(bot.symbol)
     async with orch._get_bot_lock(bot_id):
         adapter = await orch.get_adapter(bot.environment)
+        product = await _resolve_latest_product(orch, adapter, bot.symbol)
+        now = datetime.now(timezone.utc)
+        open_lots = await orch.repo.list_lots(bot_id, only_open=True)
+        await acknowledge_contract_size_change(bot, open_lots, orch.repo, product, now)
+        if bot.status == BotStatus.CONTRACT_SIZE_HALTED:
+            bot.status = BotStatus.HOLDING_ACTIVE if open_lots else BotStatus.ARMED_FLAT
         await cancel_all_grid_orders(bot, adapter, repo=None)
         if payload.max_buy_price_usd is not None:
             bot.max_buy_price_usd = to_decimal(payload.max_buy_price_usd) if payload.max_buy_price_usd else None
@@ -653,8 +689,9 @@ async def adjust_params(request: Request, bot_id: str, payload: AdjustParamsRequ
 @router.post("/{bot_id}/refresh-orders")
 async def refresh_bot_orders(request: Request, bot_id: str) -> dict:
     """
-    Cancel every active bot order on Delta Exchange, reset Center Point C to current live market price,
-    and immediately place a fresh clean SxS sliding grid around the new Center Point.
+    Cancel every active bot order on Delta Exchange, forget old order/lot baseline so the bot opens
+    like first creation around true live market price (snapping stale last-trade prints inside Bid/Ask),
+    and immediately place a clean symmetric SxS sliding grid.
     """
     orch = request.app.state.orchestrator
     bot = await orch.repo.get_bot(bot_id)
@@ -663,13 +700,21 @@ async def refresh_bot_orders(request: Request, bot_id: str) -> dict:
     if bot.status == BotStatus.STOPPED:
         raise HTTPException(status_code=400, detail="Cannot refresh orders on a stopped bot")
 
-    product = orch.products.get(bot.symbol)
-    if product is None:
-        raise HTTPException(status_code=404, detail=f"Unknown symbol: {bot.symbol}")
-
     now = datetime.now(timezone.utc)
     async with orch._get_bot_lock(bot_id):
         adapter = await orch.get_adapter(bot.environment)
+        product = await _resolve_latest_product(orch, adapter, bot.symbol)
+        if product is None:
+            raise HTTPException(status_code=404, detail=f"Unknown symbol: {bot.symbol}")
+
+        pre_lots = await orch.repo.list_lots(bot_id, only_open=True)
+        if await ensure_bot_contract_size_safe(bot, pre_lots, orch.repo, adapter, product, now) or bot.status == BotStatus.CONTRACT_SIZE_HALTED:
+            await orch.broadcast({"event": "bot_status_changed", "data": {"bot_id": bot_id, "status": bot.status.value}})
+            raise HTTPException(
+                status_code=409,
+                detail=bot.last_safeguard_reason or "Contract size changed on Delta — edit lot quantity and Restart first",
+            )
+
         cancelled_orders = await cancel_all_grid_orders(bot, adapter, repo=None)
         bot.last_safeguard_reason = None
         bot.cooldown_until = None
@@ -691,9 +736,18 @@ async def refresh_bot_orders(request: Request, bot_id: str) -> dict:
         bot.active_sell_orders = []
         sync_primary_order_fields(bot)
 
+        # Forget prior bot-lot baseline so Refresh opens fresh symmetric Dip/Jump orders like first creation,
+        # while Option B cost floors protect every new Buy executed from this point forward.
+        open_lots = await orch.repo.list_lots(bot_id, only_open=True)
+        for lot in open_lots:
+            if lot.remaining_contracts > 0 and not lot.is_adopted:
+                lot.is_adopted = True
+                lot.updated_at = now
+                await orch.repo.save_lot(lot)
+
         orch.invalidate_wallet_cache(bot.environment)
         quote_res, oo_res, pos_res, wallet_res = await asyncio.gather(
-            adapter.get_ticker(bot.symbol),
+            fetch_live_ticker(adapter, bot.symbol),
             adapter.get_open_orders(product_id=bot.product_id),
             adapter.get_position(product_id=bot.product_id),
             orch.get_cached_wallet_balance_inr(bot.environment, adapter, force=True),
@@ -711,9 +765,13 @@ async def refresh_bot_orders(request: Request, bot_id: str) -> dict:
                 best_ask=bot.last_observed_ltp_usd or bot.center_point_usd,
             ))
         )
-        if quote.ltp > ZERO:
-            orch.quotes[bot.symbol] = quote
-            orch.quotes_by_env[(bot.environment, bot.symbol)] = quote
+        live_ltp = effective_market_price(quote, product.tick_size)
+        if live_ltp <= ZERO:
+            live_ltp = bot.last_observed_ltp_usd or bot.center_point_usd
+        effective_quote = quote.model_copy(update={"ltp": live_ltp}) if (live_ltp > ZERO and live_ltp != quote.ltp) else quote
+        if live_ltp > ZERO:
+            orch.quotes[bot.symbol] = effective_quote
+            orch.quotes_by_env[(bot.environment, bot.symbol)] = effective_quote
 
         raw_open_orders = oo_res if isinstance(oo_res, list) else []
         exchange_open_orders = [
@@ -724,14 +782,12 @@ async def refresh_bot_orders(request: Request, bot_id: str) -> dict:
         avail_inr = wallet_res[0] if isinstance(wallet_res, tuple) else bot.margin_state_inr.wallet_available_inr
         bot.margin_state_inr.wallet_available_inr = avail_inr
 
-        live_ltp = quote.ltp if quote.ltp > ZERO else (bot.last_observed_ltp_usd or bot.center_point_usd)
         prev_center = bot.center_point_usd
         bot.center_point_usd = live_ltp
         bot.last_observed_ltp_usd = live_ltp
-        bot.last_best_bid_usd = quote.best_bid
-        bot.last_best_ask_usd = quote.best_ask
+        bot.last_best_bid_usd = effective_quote.best_bid
+        bot.last_best_ask_usd = effective_quote.best_ask
 
-        open_lots = await orch.repo.list_lots(bot_id, only_open=True)
         local_held = sum(l.remaining_contracts for l in open_lots if l.remaining_contracts > 0)
         exch_held = (
             max(0, int(Decimal(str(pos_res.get("size", 0)))))
@@ -756,7 +812,7 @@ async def refresh_bot_orders(request: Request, bot_id: str) -> dict:
             repo=orch.repo,
             adapter=adapter,
             product=product,
-            quote=quote,
+            quote=effective_quote,
             book=orch.orderbooks.get(bot.symbol),
             exchange_open_orders=exchange_open_orders,
             exch_long_qty=exch_held,

@@ -27,6 +27,7 @@ class BotStatus(str, Enum):
     FUNDS_EXHAUSTED_HOLDING = "FUNDS_EXHAUSTED_HOLDING"
     UPPER_LIMIT_SELL_ONLY = "UPPER_LIMIT_SELL_ONLY"
     PAUSED = "PAUSED"
+    CONTRACT_SIZE_HALTED = "CONTRACT_SIZE_HALTED"
     STOPPED = "STOPPED"
 
 
@@ -205,6 +206,7 @@ class BotDocument(BaseModel):
     platform_region: str = "INDIA"
     symbol: str
     product_id: int
+    contract_value: Decimal | None = None
     settling_asset: str = "INR"
     inr_conversion_rate: Decimal = Decimal("85")
     trend: Literal["long"] = "long"

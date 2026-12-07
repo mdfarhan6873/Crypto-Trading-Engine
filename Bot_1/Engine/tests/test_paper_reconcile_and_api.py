@@ -1704,14 +1704,13 @@ def test_refresh_orders_settles_missed_fills_and_protects_bot_lot_cost_floor(tmp
         assert Decimal(ref_body["new_center_usd"]) == Decimal("1723.00")
         assert Decimal(ref_bot["center_point_usd"]) == Decimal("1723.00")
 
-        # Fresh 5 Buys placed below $1723.00 (B1 = $1714.35), while S1 stays profit-protected >= $1740.00
-        # for the bot-bought $1731.30 lot instead of selling at a net loss around $1731.65!
+        # Pre-refresh baseline is reset like opening a brand-new bot:
+        # Fresh 5 Buys below $1723.00 (B1 = $1714.35) AND clean 3 Sells above $1723.00 (S1 = $1731.65, zero gap!)
         assert ref_body["placed_buys"] == 5
         assert ref_body["placed_sells"] == 3
         assert Decimal(ref_bot["active_buy_orders"][0]["target_price_usd"]) == Decimal("1714.35")
         sell_prices = [Decimal(s["target_price_usd"]) for s in ref_bot["active_sell_orders"]]
-        assert sell_prices[0] >= Decimal("1740.00")
-        assert len(sell_prices) == 3
+        assert sell_prices == [Decimal("1731.65"), Decimal("1740.35"), Decimal("1749.10")]
 
         # 3. Subsequent 15s reconciler pass causes ZERO churn (keeps exact same open order IDs)
         oids_after_refresh = {oid for oid, o in adapter.open_orders.items() if o.state == "open"}
@@ -1726,3 +1725,340 @@ def test_refresh_orders_settles_missed_fills_and_protects_bot_lot_cost_floor(tmp
         asyncio.run(_run_reconcile_pass())
         oids_after_reconcile = {oid for oid, o in adapter.open_orders.items() if o.state == "open"}
         assert oids_after_reconcile == oids_after_refresh
+
+        # 4. Option B protection still applies to NEW buys executed AFTER Refresh ($1714.35 post-refresh lot)
+        from app.core.center_engine import build_desired_sell_slots
+        from app.models.domain import PositionLot
+
+        async def _check_post_refresh_option_b():
+            b = await api_orch.repo.get_bot(bid)
+            assert b is not None
+            prod = api_orch.products["ETHUSD"]
+            new_post_lot = PositionLot(
+                lot_id="post_refresh_lot",
+                bot_id=b.bot_id,
+                sequence_no=99,
+                environment=EnvironmentProfile.INDIA_MAINNET,
+                symbol="ETHUSD",
+                product_id=3136,
+                contract_value=prod.contract_value,
+                center_before_entry_usd=Decimal("1723.00"),
+                entry_price_usd=Decimal("1714.35"),
+                contracts=1,
+                remaining_contracts=1,
+                target_sell_price_usd=Decimal("1722.95"),
+                is_adopted=False,
+            )
+            b_drop = b.model_copy()
+            b_drop.center_point_usd = Decimal("1690.00")
+            return build_desired_sell_slots(b_drop, sellable_contracts=1, product=prod, preserve_existing=False, open_lots=[new_post_lot])
+
+        post_protected = asyncio.run(_check_post_refresh_option_b())
+        assert post_protected[0].target_price_usd >= Decimal("1722.95")
+
+
+def test_refresh_uses_live_mid_when_last_price_off_book_like_polusd(tmp_path, monkeypatch):
+    import app.config as cfg_mod
+    from app.models.domain import ProductSpec
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("REDIS_URL=redis://127.0.0.1:6379/0\n", encoding="utf-8")
+    monkeypatch.setattr(cfg_mod, "ENV_FILE_PATH", env_file)
+    monkeypatch.setattr(cfg_mod.settings, "dashboard_auth_token", "")
+
+    async def noop_connect(self):
+        self.connected = False
+
+    async def noop_ws_start(self):
+        return None
+
+    async def fake_products(self):
+        return []
+
+    monkeypatch.setattr(RedisManager, "connect", noop_connect)
+    monkeypatch.setattr("app.adapters.delta_ws.DeltaWebSocketManager.start", noop_ws_start)
+    monkeypatch.setattr("app.adapters.delta_rest.DeltaRestAdapter.get_products", fake_products)
+
+    with TestClient(app) as client:
+        api_orch = app.state.orchestrator
+        adapter = FakeDeltaExchangeAdapter(initial_wallet_inr=Decimal("300000"))
+        pol_spec = ProductSpec(
+            product_id=99015,
+            symbol="POLUSD",
+            tick_size=Decimal("0.00001"),
+            contract_value=Decimal("1"),
+        )
+        adapter.products[99015] = pol_spec
+        api_orch.products["POLUSD"] = pol_spec
+        adapter.positions[99015] = {"size": 20, "entry_price": Decimal("0.06280"), "margin_inr": Decimal("500")}
+        # Simulate POLUSD stale last-trade print $0.06217 while live Bid/Ask/Mark sits at $0.06255-$0.06259 / $0.06257
+        adapter.quotes["POLUSD"] = MarketQuote(
+            symbol="POLUSD",
+            ltp=Decimal("0.06217"),
+            mark_price=Decimal("0.06257"),
+            best_bid=Decimal("0.06255"),
+            best_ask=Decimal("0.06259"),
+            funding_rate_8h=Decimal("0.0001"),
+        )
+        api_orch.rest_adapters[EnvironmentProfile.INDIA_MAINNET] = adapter
+
+        res_create = client.post(
+            "/api/v1/bots",
+            json={
+                "name": "POL Live Book Center Test",
+                "symbol": "POLUSD",
+                "environment": "INDIA_MAINNET",
+                "ltp_source": "MANUAL_START_LTP",
+                "manual_start_ltp_usd": "0.06300",
+                "strategy_config": {
+                    "strategy_mode": "RECORDED_POINT_GRID",
+                    "exit_mode": "FIXED_LIMIT_BOOK",
+                    "buy_dip_pct": "0.005",
+                    "sell_profit_pct": "0.005",
+                    "tp_mode": "STRICT_GROSS_PCT",
+                    "order_size_mode": "CONTRACTS",
+                    "order_size_value": "2",
+                    "leverage": 1,
+                    "grid_window_size": 5,
+                },
+            },
+        )
+        assert res_create.status_code == 200
+        bid = res_create.json()["bot"]["bot_id"]
+
+        res_ref = client.post(f"/api/v1/bots/{bid}/refresh-orders")
+        assert res_ref.status_code == 200
+        body = res_ref.json()
+        assert Decimal(body["new_center_usd"]) == Decimal("0.06257")
+        assert Decimal(body["bot"]["center_point_usd"]) == Decimal("0.06257")
+        # B1 = floor(0.06257 * 0.995) = 0.06225; S1 = ceil(0.06257 * 1.005) = 0.06289 (zero gap around $0.06257)
+        assert Decimal(body["bot"]["active_buy_orders"][0]["target_price_usd"]) == Decimal("0.06225")
+        assert Decimal(body["bot"]["active_sell_orders"][0]["target_price_usd"]) == Decimal("0.06289")
+
+
+def test_contract_value_change_halts_bot_with_notice_and_resumes_after_edit(tmp_path, monkeypatch):
+    import asyncio
+    import app.config as cfg_mod
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("REDIS_URL=redis://127.0.0.1:6379/0\n", encoding="utf-8")
+    monkeypatch.setattr(cfg_mod, "ENV_FILE_PATH", env_file)
+    monkeypatch.setattr(cfg_mod.settings, "dashboard_auth_token", "")
+
+    async def noop_connect(self):
+        self.connected = False
+
+    async def noop_ws_start(self):
+        return None
+
+    async def fake_products(self):
+        return []
+
+    monkeypatch.setattr(RedisManager, "connect", noop_connect)
+    monkeypatch.setattr("app.adapters.delta_ws.DeltaWebSocketManager.start", noop_ws_start)
+    monkeypatch.setattr("app.adapters.delta_rest.DeltaRestAdapter.get_products", fake_products)
+
+    with TestClient(app) as client:
+        api_orch = app.state.orchestrator
+        adapter = FakeDeltaExchangeAdapter(initial_wallet_inr=Decimal("500000"))
+        adapter.positions[27] = {"size": 20, "entry_price": Decimal("70000.0"), "margin_inr": Decimal("25000")}
+        adapter.update_market_quote(
+            MarketQuote(
+                symbol="BTCUSD",
+                ltp=Decimal("70000.0"),
+                mark_price=Decimal("70000.0"),
+                best_bid=Decimal("69995.0"),
+                best_ask=Decimal("70000.0"),
+                funding_rate_8h=Decimal("0.0001"),
+            )
+        )
+        api_orch.rest_adapters[EnvironmentProfile.INDIA_MAINNET] = adapter
+
+        res_create = client.post(
+            "/api/v1/bots",
+            json={
+                "name": "BTC Contract Size Safeguard Test",
+                "symbol": "BTCUSD",
+                "environment": "INDIA_MAINNET",
+                "ltp_source": "MANUAL_START_LTP",
+                "manual_start_ltp_usd": "70000.0",
+                "strategy_config": {
+                    "strategy_mode": "RECORDED_POINT_GRID",
+                    "exit_mode": "FIXED_LIMIT_BOOK",
+                    "buy_dip_pct": "0.005",
+                    "sell_profit_pct": "0.005",
+                    "tp_mode": "STRICT_GROSS_PCT",
+                    "order_size_mode": "CONTRACTS",
+                    "order_size_value": "10",
+                    "leverage": 1,
+                    "grid_window_size": 5,
+                },
+            },
+        )
+        assert res_create.status_code == 200
+        bot_doc = res_create.json()["bot"]
+        bid = bot_doc["bot_id"]
+        assert Decimal(bot_doc["contract_value"]) == Decimal("0.001")
+        assert len({oid for oid, o in adapter.open_orders.items() if o.state == "open"}) == 7  # 2 Sells (20 cts @ 10/rung) + 5 Buys
+
+        # 1. Exchange changes 1 contract from 0.001 BTC -> 0.01 BTC (10x change)
+        adapter.products[27].contract_value = Decimal("0.01")
+        api_orch.products["BTCUSD"].contract_value = Decimal("0.01")
+
+        async def _trigger_reconcile():
+            b = await api_orch.repo.get_bot(bid)
+            assert b is not None
+            await api_orch._reconcile_one_bot(b, run_startup_catchup=False)
+
+        asyncio.run(_trigger_reconcile())
+
+        # Bot MUST be halted with CONTRACT_SIZE_HALTED, clear Notice reason, and ALL open Buy & Sell orders cancelled
+        res_get = client.get(f"/api/v1/bots/{bid}")
+        assert res_get.status_code == 200
+        halted = res_get.json()["bot"]
+        assert halted["status"] == "CONTRACT_SIZE_HALTED"
+        assert "CONTRACT_SIZE_CHANGED" in (halted["last_safeguard_reason"] or "")
+        assert "0.001" in halted["last_safeguard_reason"] and "0.01" in halted["last_safeguard_reason"]
+        assert len([o for o in adapter.open_orders.values() if o.state == "open"]) == 0
+        # Position itself was NOT market-closed
+        assert adapter.positions[27]["size"] == 20
+
+        # Refresh & Pause must NOT clear or overwrite CONTRACT_SIZE_HALTED
+        assert client.post(f"/api/v1/bots/{bid}/refresh-orders").status_code == 409
+        res_pause = client.post(f"/api/v1/bots/{bid}/pause")
+        assert res_pause.json()["bot"]["status"] == "CONTRACT_SIZE_HALTED"
+
+        # 2. Client adjusts lot quantity (10 -> 1) in Edit Live Rules & Apply -> restarts cleanly at new contract_value
+        res_adj = client.post(
+            f"/api/v1/bots/{bid}/adjust-params",
+            json={"order_size_value": "1"},
+        )
+        assert res_adj.status_code == 200
+        restarted = res_adj.json()["bot"]
+        assert restarted["status"] == "HOLDING_ACTIVE"
+        assert restarted["last_safeguard_reason"] is None
+        assert Decimal(restarted["contract_value"]) == Decimal("0.01")
+        assert restarted["strategy_config"]["order_size_value"] == "1"
+        assert len([o for o in adapter.open_orders.values() if o.state == "open"]) == 10
+
+        # 3. Simulate a second contract change (0.01 -> 0.005) & acknowledge via /resume
+        adapter.products[27].contract_value = Decimal("0.005")
+        api_orch.products["BTCUSD"].contract_value = Decimal("0.005")
+        asyncio.run(_trigger_reconcile())
+        assert client.get(f"/api/v1/bots/{bid}").json()["bot"]["status"] == "CONTRACT_SIZE_HALTED"
+        res_res = client.post(f"/api/v1/bots/{bid}/resume")
+        assert res_res.status_code == 200
+        resumed = res_res.json()["bot"]
+        assert resumed["status"] == "HOLDING_ACTIVE"
+        assert Decimal(resumed["contract_value"]) == Decimal("0.005")
+        assert resumed["last_safeguard_reason"] is None
+
+
+def test_account_overview_reports_24h_and_overall_realized_pnl(tmp_path, monkeypatch):
+    import asyncio
+    from datetime import timedelta
+    import app.config as cfg_mod
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("REDIS_URL=redis://127.0.0.1:6379/0\n", encoding="utf-8")
+    monkeypatch.setattr(cfg_mod, "ENV_FILE_PATH", env_file)
+    monkeypatch.setattr(cfg_mod.settings, "dashboard_auth_token", "")
+
+    async def noop_connect(self):
+        self.connected = False
+
+    async def noop_ws_start(self):
+        return None
+
+    async def fake_products(self):
+        return []
+
+    monkeypatch.setattr(RedisManager, "connect", noop_connect)
+    monkeypatch.setattr("app.adapters.delta_ws.DeltaWebSocketManager.start", noop_ws_start)
+    monkeypatch.setattr("app.adapters.delta_rest.DeltaRestAdapter.get_products", fake_products)
+
+    with TestClient(app) as client:
+        api_orch = app.state.orchestrator
+        adapter = FakeDeltaExchangeAdapter(initial_wallet_inr=Decimal("300000"))
+        adapter.update_market_quote(
+            MarketQuote(
+                symbol="ETHUSD",
+                ltp=Decimal("1710.00"),
+                mark_price=Decimal("1710.00"),
+                best_bid=Decimal("1709.95"),
+                best_ask=Decimal("1710.00"),
+                funding_rate_8h=Decimal("0.0001"),
+            )
+        )
+        api_orch.rest_adapters[EnvironmentProfile.INDIA_MAINNET] = adapter
+
+        res_create = client.post(
+            "/api/v1/bots",
+            json={
+                "name": "ETH 24h PnL Summary Test",
+                "symbol": "ETHUSD",
+                "environment": "INDIA_MAINNET",
+                "ltp_source": "MANUAL_START_LTP",
+                "manual_start_ltp_usd": "1710.00",
+                "strategy_config": {
+                    "strategy_mode": "RECORDED_POINT_GRID",
+                    "exit_mode": "FIXED_LIMIT_BOOK",
+                    "buy_dip_pct": "0.005",
+                    "sell_profit_pct": "0.005",
+                    "tp_mode": "STRICT_GROSS_PCT",
+                    "order_size_mode": "CONTRACTS",
+                    "order_size_value": "1",
+                    "leverage": 1,
+                    "grid_window_size": 5,
+                },
+            },
+        )
+        assert res_create.status_code == 200
+        bid = res_create.json()["bot"]["bot_id"]
+
+        async def _seed_pnl_events():
+            now = datetime.now(timezone.utc)
+            b = await api_orch.repo.get_bot(bid)
+            assert b is not None
+            b.stats_inr.net_realized_pnl_inr = Decimal("4870.95")
+            await api_orch.repo.save_bot(b)
+            # Older close (26h ago -> counts in Overall, NOT in 24h)
+            await api_orch.repo.add_pnl_entry(
+                {
+                    "event_id": "pnl_old",
+                    "bot_id": bid,
+                    "environment": "INDIA_MAINNET",
+                    "symbol": "ETHUSD",
+                    "net_amount_inr": Decimal("4000.00"),
+                    "recorded_at": now - timedelta(hours=26),
+                }
+            )
+            # Two closes inside trailing 24h window (+920.50 - 49.55 = +870.95)
+            await api_orch.repo.add_pnl_entry(
+                {
+                    "event_id": "pnl_24h_1",
+                    "bot_id": bid,
+                    "environment": "INDIA_MAINNET",
+                    "symbol": "ETHUSD",
+                    "net_amount_inr": Decimal("920.50"),
+                    "recorded_at": now - timedelta(hours=4),
+                }
+            )
+            await api_orch.repo.add_pnl_entry(
+                {
+                    "event_id": "pnl_24h_2",
+                    "bot_id": bid,
+                    "environment": "INDIA_MAINNET",
+                    "symbol": "ETHUSD",
+                    "net_amount_inr": Decimal("-49.55"),
+                    "recorded_at": now - timedelta(minutes=15),
+                }
+            )
+
+        asyncio.run(_seed_pnl_events())
+        res_ov = client.get("/api/v1/account/overview?refresh=true")
+        assert res_ov.status_code == 200
+        ov = res_ov.json()
+        assert Decimal(ov["overall_realized_pnl_inr"]) == Decimal("4870.95")
+        assert Decimal(ov["realized_24h_pnl_inr"]) == Decimal("870.95")
+        assert ov["realized_24h_trades_count"] == 2

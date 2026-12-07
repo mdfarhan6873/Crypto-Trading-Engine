@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 from uuid import uuid4
@@ -29,7 +30,12 @@ from app.core.grid_sync import (
     is_within_delta_price_band,
     sync_sliding_grid_with_exchange,
 )
-from app.core.reconciler import reconcile_bot_with_exchange
+from app.core.reconciler import (
+    ensure_bot_contract_size_safe,
+    fetch_live_products,
+    fetch_live_ticker,
+    reconcile_bot_with_exchange,
+)
 from app.db.client import RedisManager
 from app.db.repositories import TradingRepository
 from app.models.domain import (
@@ -114,6 +120,7 @@ class BotOrchestrator:
         self.ui_subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self.has_leader_lock: bool = False
         self.started_at: datetime = datetime.now(timezone.utc)
+        self._last_product_sync_ts: float = 0.0
         self._bg_tasks: list[asyncio.Task[None]] = []
         self._running = False
 
@@ -300,11 +307,19 @@ class BotOrchestrator:
                 }
             )
 
+        overall_realized_inr = sum((b.stats_inr.net_realized_pnl_inr for b in bots), ZERO).quantize(Decimal("0.01"))
+        realized_24h_inr, realized_24h_trades = await self.repo.sum_24h_net_pnl_inr(
+            environment=target_env.value,
+            cutoff=now - timedelta(hours=24),
+        )
         payload = {
             "environment": target_env.value,
             "wallet_connected": wallet_connected,
             "error": error_msg,
             "captured_at": now.isoformat(),
+            "realized_24h_pnl_inr": realized_24h_inr,
+            "realized_24h_trades_count": realized_24h_trades,
+            "overall_realized_pnl_inr": overall_realized_inr,
             "wallet": {
                 "available_inr": avail_inr.quantize(Decimal("0.01")),
                 "total_inr": total_inr.quantize(Decimal("0.01")),
@@ -320,8 +335,17 @@ class BotOrchestrator:
         self._account_cache[target_env] = (payload, now)
         return payload
 
+    async def _refresh_live_products(self, adapter: ExchangeAdapter) -> None:
+        """Pull live product specs (including contract_value changes) into memory and Redis."""
+        products = await fetch_live_products(adapter)
+        if products:
+            for p in products:
+                self.products[p.symbol] = p
+            await self.repo.upsert_products(products)
+        self._last_product_sync_ts = time.monotonic()
+
     async def _reconcile_one_bot(self, bot: BotDocument, run_startup_catchup: bool = False) -> None:
-        if bot.status == BotStatus.STOPPED:
+        if bot.status in {BotStatus.STOPPED, BotStatus.CONTRACT_SIZE_HALTED}:
             return
         product = self.products.get(bot.symbol)
         if product is None:
@@ -330,10 +354,18 @@ class BotOrchestrator:
             adapter = await self.get_adapter(bot.environment)
             async with self._get_bot_lock(bot.bot_id):
                 latest = await self.repo.get_bot(bot.bot_id)
-                if latest and latest.status != BotStatus.STOPPED:
-                    await reconcile_bot_with_exchange(
+                if latest and latest.status not in {BotStatus.STOPPED, BotStatus.CONTRACT_SIZE_HALTED}:
+                    prev_status = latest.status
+                    res = await reconcile_bot_with_exchange(
                         latest, self.repo, adapter, product, run_startup_catchup=run_startup_catchup
                     )
+                    if isinstance(res, dict) and res.get("contract_size_halted") and prev_status != BotStatus.CONTRACT_SIZE_HALTED:
+                        await self.broadcast(
+                            {
+                                "event": "bot_status_changed",
+                                "data": {"bot_id": latest.bot_id, "status": BotStatus.CONTRACT_SIZE_HALTED.value},
+                            }
+                        )
         except Exception as exc:
             logger.warning("Reconcile failed for %s: %s", bot.bot_id, exc)
 
@@ -351,11 +383,7 @@ class BotOrchestrator:
 
         try:
             public_adapter = await self.get_adapter(self.active_env)
-            products = await public_adapter.get_products()
-            if products:
-                for p in products:
-                    self.products[p.symbol] = p
-                await self.repo.upsert_products(products)
+            await self._refresh_live_products(public_adapter)
         except Exception as exc:
             logger.warning("Startup product sync skipped/offline: %s", exc)
 
@@ -514,18 +542,18 @@ class BotOrchestrator:
                 await asyncio.sleep(settings.reconcile_interval_seconds)
                 if not self.has_leader_lock:
                     continue
-                if len(self.products) <= 3:
+                if len(self.products) <= 3 or (time.monotonic() - self._last_product_sync_ts) >= 60.0:
                     try:
                         public_adapter = await self.get_adapter(self.active_env)
-                        products = await public_adapter.get_products()
-                        if products:
-                            for p in products:
-                                self.products[p.symbol] = p
-                            await self.repo.upsert_products(products)
+                        await self._refresh_live_products(public_adapter)
                     except Exception:
                         pass
                 bots = await self.repo.list_bots(environment=self.active_env.value)
-                coros = [self._reconcile_one_bot(b, run_startup_catchup=False) for b in bots if b.status != BotStatus.STOPPED]
+                coros = [
+                    self._reconcile_one_bot(b, run_startup_catchup=False)
+                    for b in bots
+                    if b.status not in {BotStatus.STOPPED, BotStatus.CONTRACT_SIZE_HALTED}
+                ]
                 if coros:
                     await asyncio.gather(*coros, return_exceptions=True)
             except asyncio.CancelledError:
@@ -548,7 +576,7 @@ class BotOrchestrator:
                 adapter = await self.get_adapter(self.active_env)
 
                 for bot in bots:
-                    if bot.status in {BotStatus.STOPPED, BotStatus.PAUSED} or bot.symbol in checked_syms:
+                    if bot.status in {BotStatus.STOPPED, BotStatus.PAUSED, BotStatus.CONTRACT_SIZE_HALTED} or bot.symbol in checked_syms:
                         continue
                     checked_syms.add(bot.symbol)
                     quote = self.quotes.get(bot.symbol)
@@ -556,7 +584,7 @@ class BotOrchestrator:
                     if not (quote_stale or ws_down):
                         continue
                     try:
-                        fresh_quote = await adapter.get_ticker(bot.symbol)
+                        fresh_quote = await fetch_live_ticker(adapter, bot.symbol)
                         try:
                             self.orderbooks[bot.symbol] = await adapter.get_l2_orderbook(bot.symbol)
                         except Exception:
@@ -689,7 +717,11 @@ class BotOrchestrator:
             self.invalidate_wallet_cache(env)
             now_pos = datetime.now(timezone.utc)
             bots = await self.repo.list_bots_fast(environment=env.value)
-            by_pid = {b.product_id: b for b in bots if b.status != BotStatus.STOPPED}
+            by_pid = {
+                b.product_id: b
+                for b in bots
+                if b.status not in {BotStatus.STOPPED, BotStatus.CONTRACT_SIZE_HALTED}
+            }
             for item in items:
                 if not isinstance(item, dict):
                     continue
@@ -722,7 +754,7 @@ class BotOrchestrator:
                 if not self._running or not self.has_leader_lock:
                     return
                 latest = await self.repo.get_bot(bot_id)
-                if not latest or latest.status == BotStatus.STOPPED:
+                if not latest or latest.status in {BotStatus.STOPPED, BotStatus.CONTRACT_SIZE_HALTED}:
                     return
                 if expected_exch_size is not None and latest.exchange_net_position.net_contracts == expected_exch_size:
                     return
@@ -743,7 +775,7 @@ class BotOrchestrator:
 
     async def _trigger_bot_reconcile(self, bot_id: str) -> None:
         bot = await self.repo.get_bot(bot_id)
-        if not bot or bot.status == BotStatus.STOPPED:
+        if not bot or bot.status in {BotStatus.STOPPED, BotStatus.CONTRACT_SIZE_HALTED}:
             return
         await self._reconcile_one_bot(bot, run_startup_catchup=False)
 
@@ -963,6 +995,7 @@ class BotOrchestrator:
                 "gst_inr": gst_inr,
             }
         )
+        self._account_cache.pop(bot.environment, None)
         await self.broadcast(
             {
                 "event": "lot_subtracted_profit",
@@ -1027,7 +1060,7 @@ class BotOrchestrator:
         try:
             async with self._get_bot_lock(bot_id):
                 bot = await self.repo.get_bot(bot_id)
-                if not bot or bot.status in {BotStatus.PAUSED, BotStatus.STOPPED}:
+                if not bot or bot.status in {BotStatus.PAUSED, BotStatus.CONTRACT_SIZE_HALTED, BotStatus.STOPPED}:
                     return
                 product = self.products.get(bot.symbol)
                 if not product:
@@ -1036,6 +1069,15 @@ class BotOrchestrator:
                 open_lots = await self.repo.list_lots(bot_id, only_open=True)
                 book = self.orderbooks.get(bot.symbol)
                 now = datetime.now(timezone.utc)
+
+                if await ensure_bot_contract_size_safe(bot, open_lots, self.repo, adapter, product, now):
+                    await self.broadcast(
+                        {
+                            "event": "bot_status_changed",
+                            "data": {"bot_id": bot.bot_id, "status": BotStatus.CONTRACT_SIZE_HALTED.value},
+                        }
+                    )
+                    return
 
                 try:
                     wallet_avail, _ = await self.get_cached_wallet_balance_inr(bot.environment, adapter)

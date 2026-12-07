@@ -102,21 +102,21 @@ class FakeDeltaExchangeAdapter:
 
         return matched_fills
 
-    async def get_products(self) -> list[ProductSpec]:
+    async def get_products(self, use_cdn: bool = True) -> list[ProductSpec]:
         if self.public_rest_fallback is not None:
             try:
-                live = await self.public_rest_fallback.get_products()
+                live = await self.public_rest_fallback.get_products(use_cdn=use_cdn)
                 for p in live:
                     self.products[p.product_id] = p
             except Exception:
                 pass
         return list(self.products.values())
 
-    async def get_ticker(self, symbol: str) -> MarketQuote:
+    async def get_ticker(self, symbol: str, use_cdn: bool = True) -> MarketQuote:
         if symbol in self.quotes:
             return self.quotes[symbol]
         if self.public_rest_fallback is not None:
-            q = await self.public_rest_fallback.get_ticker(symbol)
+            q = await self.public_rest_fallback.get_ticker(symbol, use_cdn=use_cdn)
             self.quotes[symbol] = q
             return q
         raise ValueError(f"No quote available for {symbol}")

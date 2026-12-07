@@ -155,6 +155,9 @@ export function LiveSystemHeader({
   const maskedKey = String(credInfo?.api_key_masked || (hasApiCreds ? "API Key Configured" : "Not Set"));
 
   const totalRealized = bots.reduce((acc, b) => acc + Number(b.stats_inr.net_realized_pnl_inr || 0), 0);
+  const overallRealized = bots.length > 0 ? totalRealized : Number(account?.overall_realized_pnl_inr ?? 0);
+  const realized24h = account?.realized_24h_pnl_inr !== undefined ? Number(account.realized_24h_pnl_inr) : null;
+  const realized24hTrades = account?.realized_24h_trades_count ?? 0;
   const totalOpenLots = bots.reduce((acc, b) => acc + Number(b.stats_inr.open_lots_count || 0), 0);
   const activeBotsCount = bots.filter((b) => b.status !== "STOPPED").length;
 
@@ -407,14 +410,33 @@ export function LiveSystemHeader({
 
         <div>
           <div className="text-[11px] text-slate-500">Bot Net Realized Profit</div>
-          <div
-            className={`font-mono-num text-base font-bold ${
-              totalRealized >= 0 ? "text-emerald-700" : "text-red-700"
-            }`}
-          >
-            {formatInr(totalRealized, true)}
+          <div className="flex flex-wrap items-baseline gap-1.5">
+            <span
+              className={`font-mono-num text-base font-bold ${
+                overallRealized >= 0 ? "text-emerald-700" : "text-red-700"
+              }`}
+            >
+              {formatInr(overallRealized, true)}
+            </span>
+            <span className="text-[10px] font-medium text-slate-400">Overall</span>
           </div>
-          <div className="text-[10px] text-slate-500">After fees + 18% GST</div>
+          <div className="mt-0.5 flex flex-wrap items-center gap-1 font-mono-num text-[11px]">
+            <span className="text-slate-500">24h:</span>
+            <span
+              className={`font-semibold ${
+                realized24h === null
+                  ? "text-slate-500"
+                  : realized24h >= 0
+                  ? "text-emerald-700"
+                  : "text-red-700"
+              }`}
+            >
+              {realized24h !== null ? formatInr(realized24h, true) : "—"}
+            </span>
+            <span className="text-[10px] text-slate-400">
+              {realized24hTrades > 0 ? `(${realized24hTrades} closes)` : "After fees + GST"}
+            </span>
+          </div>
         </div>
       </div>
 

@@ -185,7 +185,9 @@ export default function LiveGridCommandCenterPage() {
   const handlePauseAll = async () => {
     try {
       await Promise.all(
-        bots.filter((b) => b.status !== "PAUSED" && b.status !== "STOPPED").map((b) => engineApi.pauseBot(b.bot_id))
+        bots
+          .filter((b) => b.status !== "PAUSED" && b.status !== "STOPPED" && b.status !== "CONTRACT_SIZE_HALTED")
+          .map((b) => engineApi.pauseBot(b.bot_id))
       );
       await loadAll(true, false);
     } catch (err) {

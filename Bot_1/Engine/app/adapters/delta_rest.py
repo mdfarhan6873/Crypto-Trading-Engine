@@ -208,13 +208,13 @@ class DeltaRestAdapter:
 
         raise DeltaApiError(500, "Exceeded retry attempts.")
 
-    async def get_products(self) -> list[ProductSpec]:
+    async def get_products(self, use_cdn: bool = True) -> list[ProductSpec]:
         raw = await self._request(
             "GET",
             "/v2/products",
             params={"contract_types": "perpetual_futures", "states": "live"},
             private=False,
-            use_cdn=True,
+            use_cdn=use_cdn,
         )
         specs: list[ProductSpec] = []
         for item in raw or []:
@@ -240,8 +240,8 @@ class DeltaRestAdapter:
             )
         return specs
 
-    async def get_ticker(self, symbol: str) -> MarketQuote:
-        res = await self._request("GET", f"/v2/tickers/{symbol}", private=False, use_cdn=True)
+    async def get_ticker(self, symbol: str, use_cdn: bool = True) -> MarketQuote:
+        res = await self._request("GET", f"/v2/tickers/{symbol}", private=False, use_cdn=use_cdn)
         return MarketQuote(**parse_delta_quote(res or {}, fallback_symbol=symbol))
 
     async def get_l2_orderbook(self, symbol: str) -> L2OrderBook:

@@ -256,3 +256,37 @@ def extract_delta_book_levels(raw_levels: Any, limit: int = 10) -> list[tuple[De
         if px > ZERO:
             out.append((px, sz))
     return out
+
+
+def effective_market_price(quote: Any, tick_size: Decimal | None = None) -> Decimal:
+    """
+    Resolve the true live reference price for Refresh/re-centering:
+    prefers `ltp` when inside live `[best_bid, best_ask]`, or snaps stale off-book
+    `last_price`/`close` prints on thinner pairs (e.g. POLUSD) to live `mark_price`/mid-book.
+    """
+    if quote is None:
+        return ZERO
+    if isinstance(quote, dict):
+        ltp = to_decimal(quote.get("ltp") or quote.get("close") or quote.get("last_price"))
+        mark = to_decimal(quote.get("mark_price"), ltp)
+        bid = to_decimal(quote.get("best_bid"))
+        ask = to_decimal(quote.get("best_ask"))
+    else:
+        ltp = to_decimal(getattr(quote, "ltp", ZERO))
+        mark = to_decimal(getattr(quote, "mark_price", ltp), ltp)
+        bid = to_decimal(getattr(quote, "best_bid", ZERO))
+        ask = to_decimal(getattr(quote, "best_ask", ZERO))
+
+    if bid > ZERO and ask >= bid and ask > ZERO:
+        mid = (bid + ask) / Decimal("2")
+        if ltp <= ZERO or ltp < bid or ltp > ask:
+            ref = mark if (bid <= mark <= ask) else mid
+        else:
+            ref = ltp
+    else:
+        ref = ltp if ltp > ZERO else mark
+
+    if ref > ZERO and tick_size is not None and tick_size > ZERO:
+        rounded = (ref / tick_size).to_integral_value(rounding=ROUND_HALF_UP) * tick_size
+        return max(tick_size, rounded)
+    return ref

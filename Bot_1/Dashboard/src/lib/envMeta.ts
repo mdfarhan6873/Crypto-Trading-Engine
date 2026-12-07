@@ -58,6 +58,10 @@ export const BOT_STATUS_META: Record<BotStatus, { label: string; badgeClass: str
     label: "Buys Paused",
     badgeClass: "bg-slate-100 text-slate-700 border-slate-300",
   },
+  CONTRACT_SIZE_HALTED: {
+    label: "Halted · Contract Changed",
+    badgeClass: "bg-red-50 text-red-700 border-red-300",
+  },
   STOPPED: {
     label: "Stopped",
     badgeClass: "bg-slate-100 text-slate-500 border-slate-200",

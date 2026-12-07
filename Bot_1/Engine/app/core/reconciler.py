@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import logging
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -23,6 +24,7 @@ from app.core.center_engine import (
 from app.core.grid_sync import (
     bot_order_prefix,
     build_client_order_id,
+    cancel_all_grid_orders,
     is_within_delta_price_band,
     sync_sliding_grid_with_exchange,
 )
@@ -32,6 +34,7 @@ from app.models.domain import (
     BotStatus,
     ExecutionPoint,
     LotStatus,
+    MarketQuote,
     OrderRecord,
     OrderSide,
     PositionLot,
@@ -39,7 +42,7 @@ from app.models.domain import (
     SystemEvent,
     TradeFill,
 )
-from app.utils.decimal_math import ZERO, extract_fill_fee_gst_inr, to_decimal
+from app.utils.decimal_math import ZERO, decimal_str, extract_fill_fee_gst_inr, to_decimal
 
 logger = logging.getLogger(__name__)
 _SETTLEMENT_WAIT_SINCE: dict[str, tuple[str, datetime]] = {}
@@ -71,6 +74,114 @@ def _is_within_price_band(mark_or_bid: Decimal, target_sell: Decimal) -> bool:
     return is_within_delta_price_band(mark_or_bid, target_sell)
 
 
+async def fetch_live_products(adapter: ExchangeAdapter) -> list[ProductSpec]:
+    """Fetch product specs bypassing CDN cache when the adapter supports `use_cdn`."""
+    fn = adapter.get_products
+    try:
+        if "use_cdn" in inspect.signature(fn).parameters:
+            return await fn(use_cdn=False)  # type: ignore[call-arg]
+    except Exception:
+        pass
+    return await fn()
+
+
+async def fetch_live_ticker(adapter: ExchangeAdapter, symbol: str) -> MarketQuote:
+    """Fetch live market quote bypassing CDN cache when the adapter supports `use_cdn`."""
+    fn = adapter.get_ticker
+    try:
+        if "use_cdn" in inspect.signature(fn).parameters:
+            return await fn(symbol, use_cdn=False)  # type: ignore[call-arg]
+    except Exception:
+        pass
+    return await fn(symbol)
+
+
+async def ensure_bot_contract_size_safe(
+    bot: BotDocument,
+    open_lots: list[PositionLot],
+    repo: TradingRepository,
+    adapter: ExchangeAdapter,
+    product: ProductSpec | None,
+    now: datetime,
+) -> bool:
+    """
+    Detect if Delta Exchange revised `contract_value` for this bot's product.
+    Returns True if contract_value changed and the bot was halted cleanly (`CONTRACT_SIZE_HALTED`).
+    """
+    if product is None or product.contract_value <= ZERO:
+        return False
+
+    if bot.contract_value is None or bot.contract_value <= ZERO:
+        lot_cv = next(
+            (l.contract_value for l in open_lots if l.remaining_contracts > 0 and l.contract_value > ZERO),
+            None,
+        )
+        baseline = lot_cv if lot_cv is not None else product.contract_value
+        bot.contract_value = baseline
+        if baseline == product.contract_value:
+            await repo.save_bot(bot)
+            return False
+
+    if bot.contract_value == product.contract_value:
+        return False
+
+    old_cv_str = decimal_str(bot.contract_value)
+    new_cv_str = decimal_str(product.contract_value)
+    reason = (
+        f"CONTRACT_SIZE_CHANGED (old={old_cv_str}, new={new_cv_str}) "
+        "- Edit lot quantity in Live Rules & Restart"
+    )
+    if (
+        bot.status != BotStatus.CONTRACT_SIZE_HALTED
+        or bot.last_safeguard_reason != reason
+        or bot.active_buy_orders
+        or bot.active_sell_orders
+    ):
+        try:
+            await cancel_all_grid_orders(bot, adapter, repo=None)
+        except Exception as exc:
+            logger.warning("Contract size halt cancel error for %s: %s", bot.bot_id, exc)
+        bot.status = BotStatus.CONTRACT_SIZE_HALTED
+        bot.last_safeguard_reason = reason
+        bot.next_buy_price_usd = None
+        bot.next_sell_price_usd = None
+        bot.updated_at = now
+        await repo.save_bot(bot)
+        await repo.log_event(
+            SystemEvent(
+                event_id=f"evt_{uuid4().hex[:10]}",
+                severity="CRITICAL",
+                category="CONTRACT_SIZE_HALTED",
+                bot_id=bot.bot_id,
+                message=(
+                    f"{bot.symbol} contract size changed on Delta Exchange "
+                    f"({old_cv_str} -> {new_cv_str}). Cancelled active orders and halted bot cleanly."
+                ),
+                details={"old_contract_value": old_cv_str, "new_contract_value": new_cv_str},
+            )
+        )
+    return True
+
+
+async def acknowledge_contract_size_change(
+    bot: BotDocument,
+    open_lots: list[PositionLot],
+    repo: TradingRepository,
+    product: ProductSpec | None,
+    now: datetime,
+) -> None:
+    """Update bot & open lot contract_value baseline cleanly and clear CONTRACT_SIZE_CHANGED notice."""
+    if product is not None and product.contract_value > ZERO and bot.contract_value != product.contract_value:
+        bot.contract_value = product.contract_value
+        for lot in open_lots:
+            if lot.remaining_contracts > 0 and lot.contract_value != product.contract_value:
+                lot.contract_value = product.contract_value
+                lot.updated_at = now
+                await repo.save_lot(lot)
+    if (bot.last_safeguard_reason or "").startswith("CONTRACT_SIZE_CHANGED"):
+        bot.last_safeguard_reason = None
+
+
 async def reconcile_bot_with_exchange(
     bot: BotDocument,
     repo: TradingRepository,
@@ -94,8 +205,12 @@ async def reconcile_bot_with_exchange(
         adapter.get_fills(product_id=bot.product_id, page_size=100),
         adapter.get_open_orders(product_id=bot.product_id),
         adapter.get_position(product_id=bot.product_id),
-        adapter.get_ticker(bot.symbol),
+        fetch_live_ticker(adapter, bot.symbol),
     )
+    if await ensure_bot_contract_size_safe(bot, open_lots, repo, adapter, product, now):
+        return {"bot_id": bot.bot_id, "contract_size_halted": True, "reason": bot.last_safeguard_reason}
+    if bot.status == BotStatus.CONTRACT_SIZE_HALTED:
+        return {"bot_id": bot.bot_id, "contract_size_halted": True, "reason": bot.last_safeguard_reason}
     exchange_open_orders = [
         o
         for o in raw_open_orders
