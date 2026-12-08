@@ -1,4 +1,4 @@
-"""System Health & Live Raw JSON Inspector API endpoints."""
+"""System Health, Per-User Account Overview, and Live Raw JSON Inspector API endpoints."""
 
 from __future__ import annotations
 
@@ -7,22 +7,44 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, Request
 
 from app.api import json_safe
-from app.api.auth import extract_request_token, is_token_valid, require_api_auth
+from app.api.auth import (
+    extract_request_token,
+    require_admin_user,
+    require_current_user,
+    resolve_user_from_token,
+)
 from app.config import settings
-from app.models.domain import EnvironmentProfile
+from app.models.domain import DEFAULT_ADMIN_USER_ID, EnvironmentProfile, UserAccount
 
 router = APIRouter(prefix="/api/v1", tags=["system"])
 
 
-@router.get("/account/overview", dependencies=[Depends(require_api_auth)])
+def _merged_ws_health(orch, user_id: str) -> dict:
+    shared_ws = orch.ws_managers.get(orch.active_env)
+    user_ws = orch.user_ws_managers.get(user_id)
+    shared_snap = shared_ws.health_snapshot() if shared_ws else {"public_connected": False, "private_connected": False}
+    if user_ws is None or user_ws is shared_ws:
+        return shared_snap
+    user_snap = user_ws.health_snapshot()
+    return {
+        **shared_snap,
+        "private_connected": user_snap.get("private_connected", False),
+        "private_authenticated": user_snap.get("private_authenticated", False),
+        "private_messages": user_snap.get("private_messages", 0),
+        "private_error": user_snap.get("private_error"),
+    }
+
+
+@router.get("/account/overview")
 async def get_account_overview(
     request: Request,
     environment: EnvironmentProfile | None = None,
     refresh: bool = False,
+    user: UserAccount = Depends(require_current_user),
 ) -> dict:
-    """Return full wallet INR/USD balance and ALL open coin positions from Delta Exchange."""
+    """Return full wallet INR/USD balance and ALL open coin positions for this logged-in account."""
     orch = request.app.state.orchestrator
-    overview = await orch.get_account_overview(env=environment, force=refresh)
+    overview = await orch.get_account_overview(env=environment, force=refresh, user_id=user.user_id)
     return json_safe(overview)
 
 
@@ -31,23 +53,36 @@ async def get_health(request: Request) -> dict:
     orch = request.app.state.orchestrator
     redis = request.app.state.redis
     redis_status = await redis.ping_diagnostics()
-    auth_required = bool(settings.get_dashboard_auth_token())
-    unlocked = is_token_valid(extract_request_token(request))
-    if auth_required and not unlocked:
+
+    invite_in_redis = (await orch.repo.get_app_setting("invite_code")) or ""
+    invite_required = bool(invite_in_redis or settings.get_registration_invite_code())
+    users_count = await orch.repo.count_users()
+    auth_required = bool(settings.is_multi_user_configured() or users_count > 0 or invite_in_redis)
+
+    token = extract_request_token(request)
+    user = await resolve_user_from_token(request.app, token)
+    if auth_required and user is None:
         return json_safe(
             {
                 "status": "ok" if redis_status.get("connected") else "degraded",
                 "auth_required": True,
+                "auth_mode": "multi_user",
+                "invite_required": invite_required,
+                "has_users": users_count > 0,
                 "locked": True,
             }
         )
-    ws_mgr = orch.ws_managers.get(orch.active_env)
-    rest_adapter = orch.rest_adapters.get(orch.active_env)
-    ws_snap = ws_mgr.health_snapshot() if ws_mgr else {"public_connected": False, "private_connected": False}
+
+    uid = user.user_id if user is not None else DEFAULT_ADMIN_USER_ID
+    ws_snap = _merged_ws_health(orch, uid)
+    rest_adapter = orch.user_rest_adapters.get(uid) or orch.rest_adapters.get(orch.active_env)
     return json_safe(
         {
             "status": "ok" if redis_status.get("connected") else "degraded",
             "auth_required": auth_required,
+            "auth_mode": "multi_user",
+            "invite_required": invite_required,
+            "has_users": users_count > 0,
             "locked": False,
             "environment": orch.active_env.value,
             "leader_lock": orch.has_leader_lock,
@@ -63,18 +98,28 @@ async def get_health(request: Request) -> dict:
     )
 
 
-@router.get("/system/diagnostics", dependencies=[Depends(require_api_auth)])
-async def get_system_diagnostics(request: Request) -> dict:
-    """Comprehensive live JSON payload for the Dashboard's System Health & JSON Inspector."""
+@router.get("/system/diagnostics")
+async def get_system_diagnostics(
+    request: Request,
+    user: UserAccount = Depends(require_current_user),
+) -> dict:
+    """Comprehensive per-user live JSON payload for the Dashboard's System Health & JSON Inspector."""
     orch = request.app.state.orchestrator
     redis = request.app.state.redis
     repo = request.app.state.repo
 
     redis_status = await redis.ping_diagnostics()
-    bots = await repo.list_bots()
-    events = await repo.list_events(limit=50)
-    ws_mgr = orch.ws_managers.get(orch.active_env)
-    rest_adapter = orch.rest_adapters.get(orch.active_env)
+    bots = await repo.list_bots(user_id=user.user_id)
+    events = await repo.list_events(limit=80)
+    if user.role != "admin":
+        events = [e for e in events if e.user_id == user.user_id]
+    events = events[:50]
+
+    ws_snap = _merged_ws_health(orch, user.user_id)
+    rest_adapter = orch.user_rest_adapters.get(user.user_id) or (
+        orch.rest_adapters.get(orch.active_env) if user.user_id == DEFAULT_ADMIN_USER_ID else None
+    )
+    user_ws_subscribers = sum(1 for uid in orch.ui_subscriber_users.values() if uid == user.user_id)
 
     return json_safe(
         {
@@ -84,7 +129,7 @@ async def get_system_diagnostics(request: Request) -> dict:
                 "active_environment": orch.active_env.value,
                 "has_leader_lock": orch.has_leader_lock,
                 "uptime_seconds": int((datetime.now(timezone.utc) - orch.started_at).total_seconds()),
-                "active_ws_subscribers": len(orch.ui_subscribers),
+                "active_ws_subscribers": user_ws_subscribers,
             },
             "redis": redis_status,
             "delta_exchange": {
@@ -93,7 +138,7 @@ async def get_system_diagnostics(request: Request) -> dict:
                     for k, v in settings.endpoints_for(orch.active_env).items()
                     if "secret" not in k and "key" not in k
                 },
-                "ws_health": ws_mgr.health_snapshot() if ws_mgr else None,
+                "ws_health": ws_snap,
                 "rate_limit_remaining": rest_adapter.rate_limit_remaining if rest_adapter else None,
                 "rate_limit_reset": rest_adapter.rate_limit_reset if rest_adapter else None,
             },
@@ -128,8 +173,11 @@ async def get_system_diagnostics(request: Request) -> dict:
     )
 
 
-@router.get("/system/audit-logs", dependencies=[Depends(require_api_auth)])
-async def get_audit_logs(request: Request) -> dict:
-    """Return last 50 sanitized Delta REST & WS request-response JSON entries."""
+@router.get("/system/audit-logs")
+async def get_audit_logs(
+    request: Request,
+    _admin: UserAccount = Depends(require_admin_user),
+) -> dict:
+    """Return last 50 sanitized Delta REST & WS request-response JSON entries (admin only)."""
     orch = request.app.state.orchestrator
     return json_safe({"items": orch.audit_buffer.list_items()})

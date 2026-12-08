@@ -339,8 +339,41 @@ export const engineApi = {
       method: "PUT",
       body: JSON.stringify({ ...payload, environment: "INDIA_MAINNET", set_active: true }),
     }),
-  testConnection: () =>
+  testConnection: (creds?: { api_key?: string; api_secret?: string }) =>
     apiFetch<Record<string, unknown>>("/api/v1/settings/test-connection?environment=INDIA_MAINNET", {
       method: "POST",
+      ...(creds?.api_key && creds?.api_secret
+        ? { body: JSON.stringify({ environment: "INDIA_MAINNET", ...creds }) }
+        : {}),
+    }),
+
+  registerAccount: (payload: {
+    email: string;
+    password: string;
+    display_name?: string;
+    invite_code: string;
+  }) =>
+    apiFetch<import("./types").AuthSessionResponse>("/api/v1/auth/register", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  loginAccount: (payload: { email: string; password: string }) =>
+    apiFetch<import("./types").AuthSessionResponse>("/api/v1/auth/login", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getMe: () => apiFetch<import("./types").AuthMeResponse>("/api/v1/auth/me"),
+  getAdminInviteCode: () => apiFetch<import("./types").AdminInviteInfo>("/api/v1/auth/admin/invite-code"),
+  setAdminInviteCode: (inviteCode: string) =>
+    apiFetch<{ status: string } & import("./types").AdminInviteInfo>("/api/v1/auth/admin/invite-code", {
+      method: "PUT",
+      body: JSON.stringify({ invite_code: inviteCode }),
+    }),
+  getAdminUsers: () =>
+    apiFetch<{ users: import("./types").AdminUserSummary[]; count: number }>("/api/v1/auth/admin/users"),
+  setAdminUserStatus: (userId: string, disabled: boolean) =>
+    apiFetch<{ status: string; user: import("./types").AuthUser }>(`/api/v1/auth/admin/users/${userId}/status`, {
+      method: "PUT",
+      body: JSON.stringify({ disabled }),
     }),
 };

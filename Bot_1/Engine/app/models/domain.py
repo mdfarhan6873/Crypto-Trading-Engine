@@ -14,6 +14,20 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+DEFAULT_ADMIN_USER_ID = "usr_admin"
+
+
+class UserAccount(BaseModel):
+    user_id: str
+    email: str
+    display_name: str
+    password_hash: str
+    role: Literal["admin", "user"] = "user"
+    disabled: bool = False
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
 class EnvironmentProfile(str, Enum):
     INDIA_MAINNET = "INDIA_MAINNET"
 
@@ -201,6 +215,7 @@ class BotDocument(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     bot_id: str
+    user_id: str = DEFAULT_ADMIN_USER_ID
     name: str
     environment: EnvironmentProfile
     platform_region: str = "INDIA"
@@ -252,6 +267,7 @@ class PositionLot(BaseModel):
 
     lot_id: str
     bot_id: str
+    user_id: str = DEFAULT_ADMIN_USER_ID
     sequence_no: int
     environment: EnvironmentProfile
     symbol: str
@@ -290,6 +306,7 @@ class ExecutionPoint(BaseModel):
 
     event_id: str
     bot_id: str
+    user_id: str = DEFAULT_ADMIN_USER_ID
     lot_id: str | None = None
     action: Literal[
         "ADD_LONG",
@@ -317,6 +334,7 @@ class OrderRecord(BaseModel):
     client_order_id: str
     exchange_order_id: str | None = None
     bot_id: str
+    user_id: str = DEFAULT_ADMIN_USER_ID
     lot_id: str | None = None
     environment: EnvironmentProfile
     symbol: str
@@ -342,6 +360,7 @@ class TradeFill(BaseModel):
 
     fill_id: str
     bot_id: str
+    user_id: str = DEFAULT_ADMIN_USER_ID
     lot_id: str | None = None
     client_order_id: str | None = None
     exchange_order_id: str | None = None
@@ -358,6 +377,7 @@ class TradeFill(BaseModel):
 
 class SystemEvent(BaseModel):
     event_id: str
+    user_id: str | None = None
     severity: Literal["INFO", "WARN", "CRITICAL"] = "INFO"
     category: str
     bot_id: str | None = None

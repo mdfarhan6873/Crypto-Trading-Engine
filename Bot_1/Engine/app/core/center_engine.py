@@ -935,6 +935,7 @@ def adopt_exchange_surplus_lots(
         lot = PositionLot(
             lot_id=f"lot_{bot.bot_id}_{seq:04d}",
             bot_id=bot.bot_id,
+            user_id=bot.user_id,
             sequence_no=seq,
             environment=bot.environment,
             symbol=bot.symbol,
@@ -981,6 +982,7 @@ def adopt_exchange_surplus_lots(
     exec_point = ExecutionPoint(
         event_id=f"exec_{uuid4().hex[:10]}",
         bot_id=bot.bot_id,
+        user_id=bot.user_id,
         lot_id=adopted[0].lot_id,
         action="ADOPTED_HOLDINGS",
         contracts_delta=surplus_contracts,
@@ -1103,6 +1105,7 @@ def apply_startup_catchup(
             catchup_event = ExecutionPoint(
                 event_id=f"exec_{uuid4().hex[:10]}",
                 bot_id=bot.bot_id,
+                user_id=bot.user_id,
                 action="STARTUP_CATCHUP",
                 contracts_delta=0,
                 net_contracts_after=sum(l.remaining_contracts for l in remaining_lots),
@@ -1392,6 +1395,7 @@ def apply_buy_fill(
     lot = PositionLot(
         lot_id=f"lot_{bot.bot_id}_{seq:04d}",
         bot_id=bot.bot_id,
+        user_id=bot.user_id,
         sequence_no=seq,
         environment=bot.environment,
         symbol=bot.symbol,
@@ -1452,6 +1456,7 @@ def apply_buy_fill(
     exec_point = ExecutionPoint(
         event_id=f"exec_{uuid4().hex[:10]}",
         bot_id=bot.bot_id,
+        user_id=bot.user_id,
         lot_id=lot.lot_id,
         action="ADD_LONG",
         contracts_delta=filled_contracts,
@@ -1593,6 +1598,7 @@ def apply_recorded_grid_sell_fill(
     ep = ExecutionPoint(
         event_id=f"exec_{uuid4().hex[:10]}",
         bot_id=bot.bot_id,
+        user_id=bot.user_id,
         lot_id=modified_lots[0].lot_id if modified_lots else None,
         action="SUBTRACT_PROFIT",
         contracts_delta=-total_sold,
@@ -1652,6 +1658,7 @@ def apply_sell_fill(
     return ExecutionPoint(
         event_id=f"exec_{uuid4().hex[:10]}",
         bot_id=bot.bot_id,
+        user_id=bot.user_id,
         lot_id=lot.lot_id,
         action="SUBTRACT_PROFIT",
         contracts_delta=-actual_sold,

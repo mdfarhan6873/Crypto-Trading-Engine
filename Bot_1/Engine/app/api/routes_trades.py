@@ -13,12 +13,12 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from app.api import json_safe
-from app.api.auth import require_api_auth
+from app.api.auth import require_current_user
 from app.core.grid_sync import bot_order_prefix
-from app.models.domain import BotDocument, EnvironmentProfile, ProductSpec
+from app.models.domain import BotDocument, EnvironmentProfile, ProductSpec, UserAccount
 from app.utils.decimal_math import ZERO, extract_fill_fee_gst_inr, to_decimal
 
-router = APIRouter(prefix="/api/v1/trades", tags=["trades"], dependencies=[Depends(require_api_auth)])
+router = APIRouter(prefix="/api/v1/trades", tags=["trades"])
 
 
 def parse_timestamp_us(raw: str | int | float | None) -> int | None:
@@ -154,7 +154,7 @@ async def fetch_exchange_history_for_bot(
     """Fetch coin-specific Order History + Fills directly from Delta Exchange for a time range."""
     effective_start_us = start_time_us if start_time_us is not None else parse_timestamp_us(bot.created_at.isoformat())
     effective_end_us = end_time_us
-    adapter = await orch.get_adapter(bot.environment)
+    adapter = await orch.get_adapter(bot.environment, user_id=bot.user_id)
     product = orch.products.get(bot.symbol)
 
     raw_orders, raw_fills = await asyncio.gather(
@@ -218,6 +218,7 @@ async def get_trade_history(
     start_ts: str | None = None,
     end_ts: str | None = None,
     limit: int = 100,
+    user: UserAccount = Depends(require_current_user),
 ) -> dict:
     orch = request.app.state.orchestrator
     repo = request.app.state.repo
@@ -225,27 +226,42 @@ async def get_trade_history(
     end_us = parse_timestamp_us(end_ts)
 
     if bot_id:
-        bot = await repo.get_bot(bot_id)
+        bot = await repo.get_bot(bot_id, user_id=user.user_id)
         if not bot:
             raise HTTPException(status_code=404, detail="Bot not found")
         try:
             hist = await fetch_exchange_history_for_bot(
                 orch, bot, start_time_us=start_us, end_time_us=end_us, page_size=min(limit, 200)
             )
-            return json_safe({**hist, "pnl_ledger": await repo.list_pnl_entries(bot_id=bot_id, limit=limit)})
+            return json_safe(
+                {**hist, "pnl_ledger": await repo.list_pnl_entries(bot_id=bot_id, limit=limit, user_id=user.user_id)}
+            )
         except Exception as exc:
             return json_safe(
                 {
                     "source": "offline_fallback",
                     "error": str(exc),
-                    "trades": await repo.list_trades(bot_id=bot_id, limit=limit),
+                    "trades": await repo.list_trades(bot_id=bot_id, limit=limit, user_id=user.user_id),
                     "orders_history": [],
-                    "pnl_ledger": await repo.list_pnl_entries(bot_id=bot_id, limit=limit),
+                    "pnl_ledger": await repo.list_pnl_entries(bot_id=bot_id, limit=limit, user_id=user.user_id),
                 }
             )
 
     target_env = EnvironmentProfile(environment) if environment else orch.active_env
-    adapter = await orch.get_adapter(target_env)
+    adapter = await orch.get_adapter(target_env, user_id=user.user_id)
+    if type(adapter).__name__ == "DeltaRestAdapter" and not (
+        getattr(adapter, "api_key", "") and getattr(adapter, "api_secret", "")
+    ):
+        return json_safe(
+            {
+                "source": "credentials_required",
+                "trades": [],
+                "orders_history": [],
+                "pnl_ledger": await repo.list_pnl_entries(
+                    limit=limit, environment=target_env.value, user_id=user.user_id
+                ),
+            }
+        )
     product = orch.products.get(symbol) if symbol else None
     product_id = product.product_id if product else None
     try:
@@ -267,7 +283,9 @@ async def get_trade_history(
                 "source": "delta_exchange_live",
                 "trades": trades,
                 "orders_history": orders_history,
-                "pnl_ledger": await repo.list_pnl_entries(limit=limit, environment=target_env.value),
+                "pnl_ledger": await repo.list_pnl_entries(
+                    limit=limit, environment=target_env.value, user_id=user.user_id
+                ),
             }
         )
     except Exception as exc:
@@ -275,9 +293,11 @@ async def get_trade_history(
             {
                 "source": "offline_fallback",
                 "error": str(exc),
-                "trades": await repo.list_trades(limit=limit, environment=target_env.value),
+                "trades": await repo.list_trades(limit=limit, environment=target_env.value, user_id=user.user_id),
                 "orders_history": [],
-                "pnl_ledger": await repo.list_pnl_entries(limit=limit, environment=target_env.value),
+                "pnl_ledger": await repo.list_pnl_entries(
+                    limit=limit, environment=target_env.value, user_id=user.user_id
+                ),
             }
         )
 
@@ -290,6 +310,7 @@ async def export_trades_csv(
     symbol: str | None = None,
     start_ts: str | None = None,
     end_ts: str | None = None,
+    user: UserAccount = Depends(require_current_user),
 ) -> StreamingResponse:
     res = await get_trade_history(
         request=request,
@@ -299,6 +320,7 @@ async def export_trades_csv(
         start_ts=start_ts,
         end_ts=end_ts,
         limit=200,
+        user=user,
     )
     trades = res.get("trades") or []
 

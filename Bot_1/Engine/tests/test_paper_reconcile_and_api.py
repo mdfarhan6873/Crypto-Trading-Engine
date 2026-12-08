@@ -989,6 +989,12 @@ async def test_redis_store_and_leader_lock_protocol():
         async def hdel(self, k: str, field: str):
             return 1 if self.hashes.get(k, {}).pop(field, None) is not None else 0
 
+        async def hlen(self, k: str):
+            return len(self.hashes.get(k, {}))
+
+        async def llen(self, k: str):
+            return len(self.lists.get(k, []))
+
         def pipeline(self):
             return FakePipeline(self)
 
@@ -2062,3 +2068,466 @@ def test_account_overview_reports_24h_and_overall_realized_pnl(tmp_path, monkeyp
         assert Decimal(ov["overall_realized_pnl_inr"]) == Decimal("4870.95")
         assert Decimal(ov["realized_24h_pnl_inr"]) == Decimal("870.95")
         assert ov["realized_24h_trades_count"] == 2
+
+
+def test_multi_user_invite_registration_login_and_admin_controls(tmp_path, monkeypatch):
+    import app.config as cfg_mod
+    from starlette.websockets import WebSocketDisconnect
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "REDIS_URL=redis://127.0.0.1:6379/0",
+                "REGISTRATION_INVITE_CODE=INVITE_991",
+                "INITIAL_ADMIN_EMAIL=boss@bot1.local",
+                "INITIAL_ADMIN_PASSWORD=admin_pass_123",
+                "INITIAL_ADMIN_NAME=MasterAdmin",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(cfg_mod, "ENV_FILE_PATH", env_file)
+    monkeypatch.setattr(cfg_mod.settings, "dashboard_auth_token", "")
+    monkeypatch.setattr(cfg_mod.settings, "registration_invite_code", "")
+    monkeypatch.setattr(cfg_mod.settings, "initial_admin_email", "admin@bot1.local")
+    monkeypatch.setattr(cfg_mod.settings, "initial_admin_password", "")
+
+    async def noop_connect(self):
+        self.connected = False
+
+    async def noop_ws_start(self):
+        return None
+
+    async def fake_products(self):
+        return []
+
+    monkeypatch.setattr(RedisManager, "connect", noop_connect)
+    monkeypatch.setattr("app.adapters.delta_ws.DeltaWebSocketManager.start", noop_ws_start)
+    monkeypatch.setattr("app.adapters.delta_rest.DeltaRestAdapter.get_products", fake_products)
+
+    with TestClient(app) as client:
+        # Unauthenticated /health stays locked without leaking secrets; private APIs return 401
+        h_locked = client.get("/api/v1/health")
+        assert h_locked.status_code == 200
+        assert h_locked.json()["auth_required"] is True
+        assert h_locked.json()["locked"] is True
+        assert h_locked.json()["invite_required"] is True
+        assert client.get("/api/v1/bots").status_code == 401
+        assert client.get("/api/v1/account/overview").status_code == 401
+
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect("/api/v1/stream"):
+                pass
+
+        # Registration requires exact invite code
+        bad_reg = client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "alice@bot1.local",
+                "password": "alice_secret_pw",
+                "display_name": "Alice",
+                "invite_code": "WRONG_CODE",
+            },
+        )
+        assert bad_reg.status_code == 403
+
+        good_reg = client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "Alice@Bot1.Local",
+                "password": "alice_secret_pw",
+                "display_name": "Alice Trader",
+                "invite_code": "INVITE_991",
+            },
+        )
+        assert good_reg.status_code == 200
+        reg_body = good_reg.json()
+        alice_tok = reg_body["token"]
+        assert alice_tok.startswith("b1u.")
+        assert reg_body["user"]["role"] == "user"
+        assert reg_body["user"]["email"] == "alice@bot1.local"
+        assert reg_body["has_credentials"] is False
+
+        # Duplicate email rejected cleanly
+        dup_reg = client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "alice@bot1.local",
+                "password": "alice_secret_pw",
+                "invite_code": "INVITE_991",
+            },
+        )
+        assert dup_reg.status_code == 409
+
+        # Normal user cannot access Admin invite/user endpoints
+        alice_hdr = {"Authorization": f"Bearer {alice_tok}"}
+        assert client.get("/api/v1/auth/admin/invite-code", headers=alice_hdr).status_code == 403
+        assert client.get("/api/v1/system/audit-logs", headers=alice_hdr).status_code == 403
+
+        # Admin logs in with INITIAL_ADMIN_EMAIL/PASSWORD and rotates invite code
+        admin_login = client.post(
+            "/api/v1/auth/login",
+            json={"email": "boss@bot1.local", "password": "admin_pass_123"},
+        )
+        assert admin_login.status_code == 200
+        admin_tok = admin_login.json()["token"]
+        admin_hdr = {"Authorization": f"Bearer {admin_tok}"}
+        assert admin_login.json()["user"]["role"] == "admin"
+
+        inv_get = client.get("/api/v1/auth/admin/invite-code", headers=admin_hdr)
+        assert inv_get.status_code == 200
+        assert inv_get.json()["invite_code"] == "INVITE_991"
+
+        inv_put = client.put(
+            "/api/v1/auth/admin/invite-code",
+            headers=admin_hdr,
+            json={"invite_code": "ROTATED_777"},
+        )
+        assert inv_put.status_code == 200
+
+        # Old invite fails, rotated invite works
+        assert (
+            client.post(
+                "/api/v1/auth/register",
+                json={"email": "bob@bot1.local", "password": "bob_secret_pw", "invite_code": "INVITE_991"},
+            ).status_code
+            == 403
+        )
+        bob_reg = client.post(
+            "/api/v1/auth/register",
+            json={"email": "bob@bot1.local", "password": "bob_secret_pw", "invite_code": "ROTATED_777"},
+        )
+        assert bob_reg.status_code == 200
+
+        # Admin disables Alice -> Alice immediately receives 401 on existing token
+        alice_id = reg_body["user"]["user_id"]
+        dis_res = client.put(
+            f"/api/v1/auth/admin/users/{alice_id}/status",
+            headers=admin_hdr,
+            json={"disabled": True},
+        )
+        assert dis_res.status_code == 200
+        assert client.get("/api/v1/auth/me", headers=alice_hdr).status_code == 401
+
+
+def test_multi_user_complete_isolation_wallets_bots_orders_fills_and_csv(tmp_path, monkeypatch):
+    import asyncio
+    import app.config as cfg_mod
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "REDIS_URL=redis://127.0.0.1:6379/0",
+                "REGISTRATION_INVITE_CODE=ALPHA_INV",
+                "INITIAL_ADMIN_PASSWORD=admin_master_pw",
+                "DELTA_INDIA_API_KEY=admin_only_key",
+                "DELTA_INDIA_API_SECRET=admin_only_secret",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(cfg_mod, "ENV_FILE_PATH", env_file)
+    monkeypatch.setattr(cfg_mod.settings, "dashboard_auth_token", "")
+    monkeypatch.setattr(cfg_mod.settings, "delta_india_api_key", "")
+    monkeypatch.setattr(cfg_mod.settings, "delta_india_api_secret", "")
+
+    async def noop_connect(self):
+        self.connected = False
+
+    async def noop_ws_start(self):
+        return None
+
+    async def fake_products(self):
+        return []
+
+    monkeypatch.setattr(RedisManager, "connect", noop_connect)
+    monkeypatch.setattr("app.adapters.delta_ws.DeltaWebSocketManager.start", noop_ws_start)
+    monkeypatch.setattr("app.adapters.delta_rest.DeltaRestAdapter.get_products", fake_products)
+
+    with TestClient(app) as client:
+        orch = app.state.orchestrator
+        alice_reg = client.post(
+            "/api/v1/auth/register",
+            json={"email": "alice@bot1.local", "password": "pw_alice_1", "invite_code": "ALPHA_INV"},
+        ).json()
+        bob_reg = client.post(
+            "/api/v1/auth/register",
+            json={"email": "bob@bot1.local", "password": "pw_bob_123", "invite_code": "ALPHA_INV"},
+        ).json()
+
+        alice_uid = alice_reg["user"]["user_id"]
+        bob_uid = bob_reg["user"]["user_id"]
+        alice_hdr = {"Authorization": f"Bearer {alice_reg['token']}"}
+        bob_hdr = {"Authorization": f"Bearer {bob_reg['token']}"}
+
+        # Each user saves their own Delta Exchange API credentials without touching Admin .env
+        c_a = client.put(
+            "/api/v1/settings/credentials",
+            headers=alice_hdr,
+            json={"environment": "INDIA_MAINNET", "api_key": "alice_delta_key", "api_secret": "alice_delta_sec"},
+        )
+        c_b = client.put(
+            "/api/v1/settings/credentials",
+            headers=bob_hdr,
+            json={"environment": "INDIA_MAINNET", "api_key": "bob_delta_key", "api_secret": "bob_delta_sec"},
+        )
+        assert c_a.status_code == 200 and c_b.status_code == 200
+        assert "alice_delta_key" not in env_file.read_text(encoding="utf-8")
+        assert "admin_only_key" in env_file.read_text(encoding="utf-8")
+
+        assert client.get("/api/v1/settings/credentials", headers=alice_hdr).json()["profiles"][0]["api_key_masked"] == "ali...key"
+        assert client.get("/api/v1/settings/credentials", headers=bob_hdr).json()["profiles"][0]["api_key_masked"] == "bob...key"
+
+        # Inject two isolated fake exchanges (different balances & order books)
+        alice_adapter = FakeDeltaExchangeAdapter(initial_wallet_inr=Decimal("150000"))
+        bob_adapter = FakeDeltaExchangeAdapter(initial_wallet_inr=Decimal("420000"))
+        eth_quote = MarketQuote(
+            symbol="ETHUSD",
+            ltp=Decimal("1710.00"),
+            mark_price=Decimal("1710.00"),
+            best_bid=Decimal("1709.95"),
+            best_ask=Decimal("1710.00"),
+            funding_rate_8h=Decimal("0.0001"),
+        )
+        alice_adapter.update_market_quote(eth_quote)
+        bob_adapter.update_market_quote(eth_quote)
+        orch.user_rest_adapters[alice_uid] = alice_adapter
+        orch.user_rest_adapters[bob_uid] = bob_adapter
+
+        # Both Alice and Bob create ETHUSD bots without interfering
+        bot_payload = {
+            "name": "ETH Multi-User Grid",
+            "symbol": "ETHUSD",
+            "environment": "INDIA_MAINNET",
+            "ltp_source": "MANUAL_START_LTP",
+            "manual_start_ltp_usd": "1710.00",
+            "strategy_config": {
+                "strategy_mode": "RECORDED_POINT_GRID",
+                "exit_mode": "FIXED_LIMIT_BOOK",
+                "buy_dip_pct": "0.005",
+                "sell_profit_pct": "0.005",
+                "tp_mode": "STRICT_GROSS_PCT",
+                "order_size_mode": "CONTRACTS",
+                "order_size_value": "1",
+                "leverage": 1,
+                "grid_window_size": 3,
+            },
+        }
+        a_bot_res = client.post("/api/v1/bots", headers=alice_hdr, json=bot_payload)
+        b_bot_res = client.post("/api/v1/bots", headers=bob_hdr, json=bot_payload)
+        assert a_bot_res.status_code == 200 and b_bot_res.status_code == 200
+        a_bid = a_bot_res.json()["bot"]["bot_id"]
+        b_bid = b_bot_res.json()["bot"]["bot_id"]
+        assert a_bid != b_bid
+
+        # Strict bot list & wallet overview isolation
+        a_bots = client.get("/api/v1/bots", headers=alice_hdr).json()["bots"]
+        b_bots = client.get("/api/v1/bots", headers=bob_hdr).json()["bots"]
+        assert [b["bot_id"] for b in a_bots] == [a_bid]
+        assert [b["bot_id"] for b in b_bots] == [b_bid]
+
+        a_ov = client.get("/api/v1/account/overview?refresh=true", headers=alice_hdr).json()
+        b_ov = client.get("/api/v1/account/overview?refresh=true", headers=bob_hdr).json()
+        assert Decimal(a_ov["wallet"]["total_inr"]) == Decimal("150000")
+        assert Decimal(b_ov["wallet"]["total_inr"]) == Decimal("420000")
+
+        # Cross-tenant route isolation: Alice cannot inspect/pause/stop/delete/export Bob's bot
+        assert client.get(f"/api/v1/bots/{b_bid}", headers=alice_hdr).status_code == 404
+        assert client.post(f"/api/v1/bots/{b_bid}/pause", headers=alice_hdr).status_code == 404
+        assert client.delete(f"/api/v1/bots/{b_bid}", headers=alice_hdr).status_code == 404
+        assert client.get(f"/api/v1/trades/history?bot_id={b_bid}", headers=alice_hdr).status_code == 404
+
+        # Seed realized PnL strictly on Alice + verify per-user UI WS broadcast isolation
+        async def _verify_pnl_and_ws():
+            q_a: asyncio.Queue = asyncio.Queue(maxsize=10)
+            q_b: asyncio.Queue = asyncio.Queue(maxsize=10)
+            orch.ui_subscribers.add(q_a)
+            orch.ui_subscribers.add(q_b)
+            orch.ui_subscriber_users[q_a] = alice_uid
+            orch.ui_subscriber_users[q_b] = bob_uid
+            await orch.broadcast({"event": "bot_status_changed", "data": {"bot_id": a_bid}}, user_id=alice_uid)
+            assert q_a.qsize() == 1
+            assert q_b.qsize() == 0
+
+            ab = await orch.repo.get_bot(a_bid, user_id=alice_uid)
+            assert ab is not None
+            ab.stats_inr.net_realized_pnl_inr = Decimal("312.40")
+            await orch.repo.save_bot(ab)
+            await orch.repo.add_pnl_entry(
+                {
+                    "event_id": "pnl_alice_only",
+                    "user_id": alice_uid,
+                    "bot_id": a_bid,
+                    "environment": "INDIA_MAINNET",
+                    "symbol": "ETHUSD",
+                    "net_amount_inr": Decimal("312.40"),
+                    "recorded_at": datetime.now(timezone.utc),
+                }
+            )
+
+        asyncio.run(_verify_pnl_and_ws())
+
+        a_ov2 = client.get("/api/v1/account/overview?refresh=true", headers=alice_hdr).json()
+        b_ov2 = client.get("/api/v1/account/overview?refresh=true", headers=bob_hdr).json()
+        assert Decimal(a_ov2["realized_24h_pnl_inr"]) == Decimal("312.40")
+        assert Decimal(b_ov2["realized_24h_pnl_inr"]) == Decimal("0.00")
+
+
+@pytest.mark.asyncio
+async def test_legacy_single_tenant_redis_migrates_idempotently_to_admin(tmp_path, monkeypatch):
+    import app.config as cfg_mod
+    from app.core.orchestrator import BotOrchestrator
+    from app.db.repositories import TradingRepository
+    from app.models.domain import DEFAULT_ADMIN_USER_ID, LotStatus, PositionLot
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "DASHBOARD_AUTH_TOKEN=legacy_tok_77",
+                "DELTA_INDIA_API_KEY=legacy_env_key",
+                "DELTA_INDIA_API_SECRET=legacy_env_sec",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(cfg_mod, "ENV_FILE_PATH", env_file)
+    monkeypatch.setattr(cfg_mod.settings, "dashboard_auth_token", "legacy_tok_77")
+    monkeypatch.setattr(cfg_mod.settings, "initial_admin_password", "")
+
+    class FakeLegacyRedis:
+        def __init__(self) -> None:
+            self.kv: dict[str, str] = {}
+            self.hashes: dict[str, dict[str, str]] = {}
+            self.lists: dict[str, list[str]] = {}
+
+        async def ping(self):
+            return True
+
+        async def get(self, k: str):
+            return self.kv.get(k)
+
+        async def set(self, k: str, v: str, nx: bool = False, ex: int | None = None):
+            if nx and k in self.kv:
+                return None
+            self.kv[k] = v
+            return True
+
+        async def expire(self, k: str, ttl: int):
+            return True
+
+        async def delete(self, *keys: str):
+            for k in keys:
+                self.kv.pop(k, None)
+                self.hashes.pop(k, None)
+                self.lists.pop(k, None)
+            return len(keys)
+
+        async def hset(self, k: str, field: str | None = None, value: str | None = None, mapping: dict[str, str] | None = None):
+            h = self.hashes.setdefault(k, {})
+            if mapping:
+                h.update(mapping)
+            elif field is not None and value is not None:
+                h[field] = value
+            return 1
+
+        async def hget(self, k: str, field: str):
+            return self.hashes.get(k, {}).get(field)
+
+        async def hgetall(self, k: str):
+            return dict(self.hashes.get(k, {}))
+
+        async def hdel(self, k: str, field: str):
+            return 1 if self.hashes.get(k, {}).pop(field, None) is not None else 0
+
+        async def hlen(self, k: str):
+            return len(self.hashes.get(k, {}))
+
+        async def llen(self, k: str):
+            return len(self.lists.get(k, []))
+
+        async def lpush(self, k: str, *vals: str):
+            lst = self.lists.setdefault(k, [])
+            for v in vals:
+                lst.insert(0, v)
+            return len(lst)
+
+        async def rpush(self, k: str, *vals: str):
+            lst = self.lists.setdefault(k, [])
+            lst.extend(vals)
+            return len(lst)
+
+        async def lrange(self, k: str, start: int, end: int):
+            lst = self.lists.get(k, [])
+            return lst[start : (None if end == -1 else end + 1)]
+
+        async def ltrim(self, k: str, start: int, end: int):
+            if k in self.lists:
+                self.lists[k] = self.lists[k][start : end + 1]
+            return True
+
+        async def aclose(self):
+            return None
+
+    rm = RedisManager(url="redis://127.0.0.1:6379/0", prefix="bot1")
+    fake_redis = FakeLegacyRedis()
+    rm.client = fake_redis  # type: ignore[assignment]
+    rm.connected = True
+    repo = TradingRepository(redis=rm)
+
+    # Seed old single-tenant Redis schema
+    legacy_bot = BotDocument(
+        bot_id="bot_legacy_btc",
+        name="Live Legacy BTC",
+        environment=EnvironmentProfile.INDIA_MAINNET,
+        symbol="BTCUSD",
+        product_id=27,
+        initial_start_ltp_usd=Decimal("70000"),
+        center_point_usd=Decimal("70000"),
+    )
+    legacy_lot = PositionLot(
+        lot_id="lot_legacy_1",
+        bot_id="bot_legacy_btc",
+        sequence_no=1,
+        environment=EnvironmentProfile.INDIA_MAINNET,
+        symbol="BTCUSD",
+        product_id=27,
+        contract_value=Decimal("0.001"),
+        center_before_entry_usd=Decimal("70000"),
+        entry_price_usd=Decimal("69650"),
+        contracts=2,
+        remaining_contracts=2,
+        target_sell_price_usd=Decimal("70000"),
+        status=LotStatus.OPEN_ACTIVE,
+    )
+    from app.db.repositories import dumps_json, serialize_for_store
+
+    await fake_redis.hset("bot1:bots", "bot_legacy_btc", dumps_json(serialize_for_store(legacy_bot.model_dump())))
+    await fake_redis.hset("bot1:lots:bot_legacy_btc", "lot_legacy_1", dumps_json(serialize_for_store(legacy_lot.model_dump())))
+    await fake_redis.lpush(
+        "bot1:pnl_ledger",
+        dumps_json({"event_id": "pnl_old_1", "bot_id": "bot_legacy_btc", "environment": "INDIA_MAINNET", "symbol": "BTCUSD", "net_amount_inr": "512.50", "recorded_at": datetime.now(timezone.utc).isoformat()}),
+    )
+
+    orch = BotOrchestrator(redis=rm, repo=repo)
+    await orch._bootstrap_admin_and_migrate()
+
+    # Migrated cleanly under Admin, and second migration run is a no-op
+    assert await repo.migrate_legacy_to_admin(DEFAULT_ADMIN_USER_ID) is False
+    admin_user = await repo.get_user(DEFAULT_ADMIN_USER_ID)
+    assert admin_user is not None and admin_user.role == "admin"
+
+    migrated_bots = await repo.list_bots(user_id=DEFAULT_ADMIN_USER_ID)
+    assert [b.bot_id for b in migrated_bots] == ["bot_legacy_btc"]
+    migrated_lots = await repo.list_lots("bot_legacy_btc", only_open=True, user_id=DEFAULT_ADMIN_USER_ID)
+    assert [l.lot_id for l in migrated_lots] == ["lot_legacy_1"]
+    migrated_pnl = await repo.list_pnl_entries(user_id=DEFAULT_ADMIN_USER_ID)
+    assert len(migrated_pnl) == 1 and migrated_pnl[0]["net_amount_inr"] == "512.50"
+    api_key, api_secret, _ = await orch._resolve_live_credentials(DEFAULT_ADMIN_USER_ID)
+    assert api_key == "legacy_env_key" and api_secret == "legacy_env_sec"
+

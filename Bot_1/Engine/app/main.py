@@ -8,7 +8,15 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import routes_bots, routes_markets, routes_settings, routes_system, routes_trades, ws_stream
+from app.api import (
+    routes_auth,
+    routes_bots,
+    routes_markets,
+    routes_settings,
+    routes_system,
+    routes_trades,
+    ws_stream,
+)
 from app.config import settings
 from app.core.orchestrator import BotOrchestrator
 from app.db.client import RedisManager
@@ -60,6 +68,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.include_router(routes_auth.router)
 app.include_router(routes_system.router)
 app.include_router(routes_markets.router)
 app.include_router(routes_bots.router)

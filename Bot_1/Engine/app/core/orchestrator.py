@@ -39,6 +39,7 @@ from app.core.reconciler import (
 from app.db.client import RedisManager
 from app.db.repositories import TradingRepository
 from app.models.domain import (
+    DEFAULT_ADMIN_USER_ID,
     BotDocument,
     BotStatus,
     EnvironmentProfile,
@@ -51,8 +52,9 @@ from app.models.domain import (
     ProductSpec,
     SystemEvent,
     TradeFill,
+    UserAccount,
 )
-from app.utils.crypto import SecretVault
+from app.utils.crypto import SecretVault, hash_password
 from app.utils.decimal_math import ZERO, decimal_str, extract_fill_fee_gst_inr, to_decimal
 from app.utils.logging import AuditRingBuffer
 
@@ -99,14 +101,19 @@ class BotOrchestrator:
         self.audit_buffer = AuditRingBuffer(maxlen=50)
 
         self.active_env: EnvironmentProfile = EnvironmentProfile.INDIA_MAINNET
-        self.rest_adapters: dict[EnvironmentProfile, DeltaRestAdapter] = {}
+        self.rest_adapters: dict[EnvironmentProfile, Any] = {}
+        self.user_rest_adapters: dict[str, Any] = {}
         self.ws_managers: dict[EnvironmentProfile, DeltaWebSocketManager] = {}
+        self.user_ws_managers: dict[str, DeltaWebSocketManager] = {}
 
         self.bot_locks: dict[str, asyncio.Lock] = {}
         self.wallet_margin_lock = asyncio.Lock()
         self._wallet_cache: dict[EnvironmentProfile, tuple[Decimal, Decimal, datetime]] = {}
+        self._user_wallet_cache: dict[str, tuple[Decimal, Decimal, datetime]] = {}
         self._account_cache: dict[EnvironmentProfile, tuple[dict[str, Any], datetime]] = {}
+        self._user_account_cache: dict[str, tuple[dict[str, Any], datetime]] = {}
         self._live_exch_size: dict[tuple[EnvironmentProfile, int], tuple[int, datetime]] = {}
+        self._user_live_exch_size: dict[tuple[str, int], tuple[int, datetime]] = {}
         self._ro_lock_retry_ts: dict[str, datetime] = {}
         self._reconcile_debounce_tasks: dict[str, asyncio.Task[None]] = {}
         self._pending_quotes: dict[str, MarketQuote] = {}
@@ -118,6 +125,7 @@ class BotOrchestrator:
         self.products: dict[str, ProductSpec] = _default_products()
 
         self.ui_subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+        self.ui_subscriber_users: dict[asyncio.Queue[dict[str, Any]], str] = {}
         self.has_leader_lock: bool = False
         self.started_at: datetime = datetime.now(timezone.utc)
         self._last_product_sync_ts: float = 0.0
@@ -131,9 +139,20 @@ class BotOrchestrator:
             self.bot_locks[bot_id] = lock
         return lock
 
-    def invalidate_wallet_cache(self, env: EnvironmentProfile = EnvironmentProfile.INDIA_MAINNET) -> None:
-        self._wallet_cache.pop(env, None)
-        self._account_cache.pop(env, None)
+    def invalidate_wallet_cache(
+        self, env: EnvironmentProfile = EnvironmentProfile.INDIA_MAINNET, user_id: str | None = None
+    ) -> None:
+        if user_id:
+            self._user_wallet_cache.pop(user_id, None)
+            self._user_account_cache.pop(user_id, None)
+            if user_id == DEFAULT_ADMIN_USER_ID:
+                self._wallet_cache.pop(env, None)
+                self._account_cache.pop(env, None)
+        else:
+            self._wallet_cache.pop(env, None)
+            self._account_cache.pop(env, None)
+            self._user_wallet_cache.clear()
+            self._user_account_cache.clear()
 
     async def get_cached_wallet_balance_inr(
         self,
@@ -141,105 +160,151 @@ class BotOrchestrator:
         adapter: ExchangeAdapter,
         force: bool = False,
         ttl_seconds: float = 3.0,
+        user_id: str | None = None,
     ) -> tuple[Decimal, Decimal]:
+        uid = user_id or DEFAULT_ADMIN_USER_ID
         now = datetime.now(timezone.utc)
-        if not force and env in self._wallet_cache:
-            avail, total, cached_at = self._wallet_cache[env]
+        if not force and uid in self._user_wallet_cache:
+            avail, total, cached_at = self._user_wallet_cache[uid]
             if (now - cached_at).total_seconds() <= ttl_seconds:
                 return avail, total
         avail, total = await adapter.get_wallet_balance_inr()
-        self._wallet_cache[env] = (avail, total, now)
+        self._user_wallet_cache[uid] = (avail, total, now)
+        if uid == DEFAULT_ADMIN_USER_ID:
+            self._wallet_cache[env] = (avail, total, now)
         return avail, total
 
-    async def _resolve_live_credentials(self) -> tuple[str, str, dict[str, str]]:
-        """Always prioritize .env (DELTA_INDIA_API_KEY/SECRET); fall back to Redis vault only if .env is empty."""
+    async def _resolve_live_credentials(self, user_id: str | None = None) -> tuple[str, str, dict[str, str]]:
+        """Resolve per-user encrypted Delta API credentials cleanly without cross-user .env leakage."""
+        uid = user_id or DEFAULT_ADMIN_USER_ID
         ep = settings.endpoints_for("INDIA_MAINNET")
+        if uid != DEFAULT_ADMIN_USER_ID:
+            api_key = ""
+            api_secret = ""
+            stored = await self.repo.get_credentials(EnvironmentProfile.INDIA_MAINNET, user_id=uid)
+            if stored:
+                try:
+                    api_key = self.vault.decrypt(stored.get("api_key_encrypted", ""))
+                    api_secret = self.vault.decrypt(stored.get("api_secret_encrypted", ""))
+                except ValueError as exc:
+                    logger.warning("Failed to decrypt API credentials for %s: %s", uid, exc)
+            return api_key, api_secret, ep
+
         api_key = ep["api_key"]
         api_secret = ep["api_secret"]
         if not (api_key and api_secret):
-            stored = await self.repo.get_credentials(EnvironmentProfile.INDIA_MAINNET)
+            stored = await self.repo.get_credentials(EnvironmentProfile.INDIA_MAINNET, user_id=DEFAULT_ADMIN_USER_ID)
             if stored:
                 try:
                     api_key = api_key or self.vault.decrypt(stored.get("api_key_encrypted", ""))
                     api_secret = api_secret or self.vault.decrypt(stored.get("api_secret_encrypted", ""))
                 except ValueError as exc:
-                    logger.warning("Failed to decrypt stored Live API credentials: %s", exc)
+                    logger.warning("Failed to decrypt stored Admin API credentials: %s", exc)
         return api_key, api_secret, ep
 
-    async def get_adapter(self, env: EnvironmentProfile = EnvironmentProfile.INDIA_MAINNET) -> ExchangeAdapter:
+    async def get_adapter(
+        self, env: EnvironmentProfile = EnvironmentProfile.INDIA_MAINNET, user_id: str | None = None
+    ) -> ExchangeAdapter:
+        uid = user_id or DEFAULT_ADMIN_USER_ID
         target = EnvironmentProfile.INDIA_MAINNET
-        existing = self.rest_adapters.get(target)
-        if existing is not None:
+
+        # Preserve single-user test mocks assigned directly to `orch.rest_adapters[INDIA_MAINNET]` for Admin
+        if uid == DEFAULT_ADMIN_USER_ID and target in self.rest_adapters:
+            test_or_env_adapter = self.rest_adapters[target]
+            if isinstance(test_or_env_adapter, DeltaRestAdapter):
+                api_key, api_secret, _ = await self._resolve_live_credentials(uid)
+                if api_key != test_or_env_adapter.api_key or api_secret != test_or_env_adapter.api_secret:
+                    await test_or_env_adapter.close()
+                    del self.rest_adapters[target]
+                    self.user_rest_adapters.pop(uid, None)
+                else:
+                    self.user_rest_adapters[uid] = test_or_env_adapter
+                    return test_or_env_adapter
+            else:
+                self.user_rest_adapters[uid] = test_or_env_adapter
+                return test_or_env_adapter
+
+        if uid in self.user_rest_adapters:
+            existing = self.user_rest_adapters[uid]
             if isinstance(existing, DeltaRestAdapter):
-                api_key, api_secret, _ = await self._resolve_live_credentials()
+                api_key, api_secret, _ = await self._resolve_live_credentials(uid)
                 if api_key != existing.api_key or api_secret != existing.api_secret:
                     await existing.close()
-                    del self.rest_adapters[target]
+                    del self.user_rest_adapters[uid]
                 else:
                     return existing
             else:
                 return existing
 
-        api_key, api_secret, ep = await self._resolve_live_credentials()
-        self.rest_adapters[target] = DeltaRestAdapter(
+        api_key, api_secret, ep = await self._resolve_live_credentials(uid)
+        adapter = DeltaRestAdapter(
             rest_url=ep["rest_url"],
             cdn_url=ep["cdn_url"],
             api_key=api_key,
             api_secret=api_secret,
             audit_buffer=self.audit_buffer,
         )
-        return self.rest_adapters[target]
+        self.user_rest_adapters[uid] = adapter
+        if uid == DEFAULT_ADMIN_USER_ID:
+            self.rest_adapters[target] = adapter
+        return adapter
 
     async def get_account_overview(
         self,
         env: EnvironmentProfile | None = None,
         force: bool = False,
         ttl_seconds: float = 5.0,
+        user_id: str | None = None,
     ) -> dict[str, Any]:
-        """Fetch live Delta Exchange wallet balance & open positions alongside bot mappings."""
+        """Fetch live Delta Exchange wallet balance & open positions for a specific user account."""
         target_env = env or self.active_env
+        uid = user_id or DEFAULT_ADMIN_USER_ID
         now = datetime.now(timezone.utc)
-        if not force and target_env in self._account_cache:
-            cached_payload, cached_at = self._account_cache[target_env]
+        if not force and uid in self._user_account_cache:
+            cached_payload, cached_at = self._user_account_cache[uid]
             if (now - cached_at).total_seconds() <= ttl_seconds:
                 return cached_payload
 
-        adapter = await self.get_adapter(target_env)
+        adapter = await self.get_adapter(target_env, user_id=uid)
+        api_key, api_secret, _ = await self._resolve_live_credentials(uid)
+        has_creds = bool(api_key and api_secret) or not isinstance(adapter, DeltaRestAdapter)
+
         inr_rate = Decimal("85")
         avail_inr = ZERO
         total_inr = ZERO
         wallet_connected = False
-        error_msg: str | None = None
+        error_msg: str | None = None if has_creds else "Connect your Delta Exchange API key to sync live balance"
         raw_positions: list[dict[str, Any]] = []
         raw_orders: list[dict[str, Any]] = []
 
-        async def _safe_wallet():
-            return await self.get_cached_wallet_balance_inr(target_env, adapter, force=force)
+        if has_creds:
+            async def _safe_wallet():
+                return await self.get_cached_wallet_balance_inr(target_env, adapter, force=force, user_id=uid)
 
-        async def _safe_positions():
-            return await adapter.get_positions(product_id=None)
+            async def _safe_positions():
+                return await adapter.get_positions(product_id=None)
 
-        async def _safe_orders():
-            return await adapter.get_open_orders(product_id=None)
+            async def _safe_orders():
+                return await adapter.get_open_orders(product_id=None)
 
-        w_res, p_res, o_res = await asyncio.gather(
-            _safe_wallet(), _safe_positions(), _safe_orders(), return_exceptions=True
-        )
-        if isinstance(w_res, tuple):
-            avail_inr, total_inr = w_res
-            wallet_connected = True
-        elif isinstance(w_res, Exception):
-            error_msg = str(w_res)
+            w_res, p_res, o_res = await asyncio.gather(
+                _safe_wallet(), _safe_positions(), _safe_orders(), return_exceptions=True
+            )
+            if isinstance(w_res, tuple):
+                avail_inr, total_inr = w_res
+                wallet_connected = True
+            elif isinstance(w_res, Exception):
+                error_msg = str(w_res)
 
-        if isinstance(p_res, list):
-            raw_positions = p_res
-        elif isinstance(p_res, Exception):
-            error_msg = error_msg or str(p_res)
+            if isinstance(p_res, list):
+                raw_positions = p_res
+            elif isinstance(p_res, Exception):
+                error_msg = error_msg or str(p_res)
 
-        if isinstance(o_res, list):
-            raw_orders = o_res
+            if isinstance(o_res, list):
+                raw_orders = o_res
 
-        bots = await self.repo.list_bots(environment=target_env.value)
+        bots = await self.repo.list_bots(environment=target_env.value, user_id=uid)
         bot_by_symbol = {b.symbol: b for b in bots if b.status != BotStatus.STOPPED}
 
         orders_by_pid: dict[int, list[dict[str, Any]]] = {}
@@ -311,9 +376,11 @@ class BotOrchestrator:
         realized_24h_inr, realized_24h_trades = await self.repo.sum_24h_net_pnl_inr(
             environment=target_env.value,
             cutoff=now - timedelta(hours=24),
+            user_id=uid,
         )
         payload = {
             "environment": target_env.value,
+            "user_id": uid,
             "wallet_connected": wallet_connected,
             "error": error_msg,
             "captured_at": now.isoformat(),
@@ -332,7 +399,9 @@ class BotOrchestrator:
             "holdings": holdings,
             "holdings_count": len(holdings),
         }
-        self._account_cache[target_env] = (payload, now)
+        self._user_account_cache[uid] = (payload, now)
+        if uid == DEFAULT_ADMIN_USER_ID:
+            self._account_cache[target_env] = (payload, now)
         return payload
 
     async def _refresh_live_products(self, adapter: ExchangeAdapter) -> None:
@@ -351,9 +420,9 @@ class BotOrchestrator:
         if product is None:
             return
         try:
-            adapter = await self.get_adapter(bot.environment)
+            adapter = await self.get_adapter(bot.environment, user_id=bot.user_id)
             async with self._get_bot_lock(bot.bot_id):
-                latest = await self.repo.get_bot(bot.bot_id)
+                latest = await self.repo.get_bot(bot.bot_id, user_id=bot.user_id)
                 if latest and latest.status not in {BotStatus.STOPPED, BotStatus.CONTRACT_SIZE_HALTED}:
                     prev_status = latest.status
                     res = await reconcile_bot_with_exchange(
@@ -363,14 +432,50 @@ class BotOrchestrator:
                         await self.broadcast(
                             {
                                 "event": "bot_status_changed",
-                                "data": {"bot_id": latest.bot_id, "status": BotStatus.CONTRACT_SIZE_HALTED.value},
-                            }
+                                "data": {
+                                    "bot_id": latest.bot_id,
+                                    "user_id": latest.user_id,
+                                    "status": BotStatus.CONTRACT_SIZE_HALTED.value,
+                                },
+                            },
+                            user_id=latest.user_id,
                         )
         except Exception as exc:
             logger.warning("Reconcile failed for %s: %s", bot.bot_id, exc)
 
+    async def _bootstrap_admin_and_migrate(self) -> None:
+        """Idempotently migrate existing single-tenant live data under Admin and sync Admin credentials from .env."""
+        migrated = await self.repo.migrate_legacy_to_admin(DEFAULT_ADMIN_USER_ID)
+        admin_email, admin_pw, admin_name = settings.get_initial_admin_config()
+        dash_tok = settings.get_dashboard_auth_token()
+        effective_pw = admin_pw or dash_tok
+        existing_admin = await self.repo.get_user(DEFAULT_ADMIN_USER_ID)
+        has_legacy_env_keys = bool(settings.endpoints_for("INDIA_MAINNET").get("api_key"))
+
+        if existing_admin is None:
+            if migrated or effective_pw or settings.is_multi_user_configured() or has_legacy_env_keys:
+                if effective_pw:
+                    admin_user = UserAccount(
+                        user_id=DEFAULT_ADMIN_USER_ID,
+                        email=admin_email,
+                        display_name=admin_name,
+                        password_hash=hash_password(effective_pw),
+                        role="admin",
+                    )
+                    await self.repo.save_user(admin_user)
+        elif effective_pw and admin_pw:
+            updated_admin = existing_admin.model_copy(
+                update={
+                    "email": admin_email,
+                    "display_name": admin_name,
+                    "password_hash": hash_password(admin_pw),
+                    "updated_at": datetime.now(timezone.utc),
+                }
+            )
+            await self.repo.save_user(updated_admin)
+
     async def start(self) -> None:
-        """Start Live engine, acquire Redis leader lock, sync products & bots concurrently, and launch WS/watchdogs."""
+        """Start Live engine, migrate legacy data cleanly, acquire Redis leader lock, and launch WS/watchdogs."""
         self._running = True
         if self.redis.connected:
             try:
@@ -381,8 +486,10 @@ class BotOrchestrator:
         else:
             self.has_leader_lock = True
 
+        await self._bootstrap_admin_and_migrate()
+
         try:
-            public_adapter = await self.get_adapter(self.active_env)
+            public_adapter = await self.get_adapter(self.active_env, user_id=DEFAULT_ADMIN_USER_ID)
             await self._refresh_live_products(public_adapter)
         except Exception as exc:
             logger.warning("Startup product sync skipped/offline: %s", exc)
@@ -405,7 +512,7 @@ class BotOrchestrator:
                     bot.status == BotStatus.FUNDING_FREEZE
                     or bot.last_safeguard_reason == "EXTREME_POSITIVE_FUNDING_FREEZE"
                 ):
-                    open_lots_for_bot = await self.repo.list_lots(bot.bot_id, only_open=True)
+                    open_lots_for_bot = await self.repo.list_lots(bot.bot_id, only_open=True, user_id=bot.user_id)
                     bot.status = BotStatus.HOLDING_ACTIVE if open_lots_for_bot else BotStatus.ARMED_FLAT
                     if bot.last_safeguard_reason == "EXTREME_POSITIVE_FUNDING_FREEZE":
                         bot.last_safeguard_reason = None
@@ -418,7 +525,15 @@ class BotOrchestrator:
         if reconcile_coros:
             await asyncio.gather(*reconcile_coros, return_exceptions=True)
 
-        await self._ensure_ws_started(self.active_env, extra_symbols=active_syms)
+        await self._ensure_ws_started(self.active_env, extra_symbols=active_syms, user_id=DEFAULT_ADMIN_USER_ID)
+        for usr in await self.repo.list_users():
+            if usr.user_id != DEFAULT_ADMIN_USER_ID and not usr.disabled:
+                creds = await self.repo.get_credentials(self.active_env, user_id=usr.user_id)
+                if creds and creds.get("api_key_encrypted"):
+                    try:
+                        await self._ensure_ws_started(self.active_env, user_id=usr.user_id)
+                    except Exception:
+                        pass
 
         self._bg_tasks.append(asyncio.create_task(self._leader_heartbeat_loop(), name="leader_heartbeat"))
         self._bg_tasks.append(asyncio.create_task(self._reconcile_loop(), name="reconciler_15s"))
@@ -441,10 +556,22 @@ class BotOrchestrator:
         self._quote_workers.clear()
         self._pending_quotes.clear()
 
-        for ws in self.ws_managers.values():
-            await ws.stop()
-        for rest in self.rest_adapters.values():
-            await rest.close()
+        stopped_ws: set[int] = set()
+        for ws in list(self.ws_managers.values()) + list(self.user_ws_managers.values()):
+            if id(ws) not in stopped_ws:
+                stopped_ws.add(id(ws))
+                await ws.stop()
+        self.ws_managers.clear()
+        self.user_ws_managers.clear()
+
+        closed_rest: set[int] = set()
+        for rest in list(self.rest_adapters.values()) + list(self.user_rest_adapters.values()):
+            if id(rest) not in closed_rest:
+                closed_rest.add(id(rest))
+                if hasattr(rest, "close"):
+                    await rest.close()
+        self.rest_adapters.clear()
+        self.user_rest_adapters.clear()
         if self.redis.connected and self.has_leader_lock:
             try:
                 await self.redis.release_leader_lock()
@@ -452,57 +579,103 @@ class BotOrchestrator:
                 pass
 
     async def _ensure_ws_started(
-        self, env: EnvironmentProfile = EnvironmentProfile.INDIA_MAINNET, extra_symbols: set[str] | None = None
+        self,
+        env: EnvironmentProfile = EnvironmentProfile.INDIA_MAINNET,
+        extra_symbols: set[str] | None = None,
+        user_id: str | None = None,
     ) -> DeltaWebSocketManager:
         target = EnvironmentProfile.INDIA_MAINNET
-        if target in self.ws_managers:
-            ws_mgr = self.ws_managers[target]
-            for sym in extra_symbols or set():
-                await ws_mgr.ensure_symbol_subscribed(sym)
-            return ws_mgr
+        uid = user_id or DEFAULT_ADMIN_USER_ID
 
-        api_key, api_secret, ep = await self._resolve_live_credentials()
+        if uid == DEFAULT_ADMIN_USER_ID:
+            if target in self.ws_managers:
+                ws_mgr = self.ws_managers[target]
+                for sym in extra_symbols or set():
+                    await ws_mgr.ensure_symbol_subscribed(sym)
+                return ws_mgr
 
-        ws = DeltaWebSocketManager(
-            ws_public_url=ep["ws_public_url"],
+            api_key, api_secret, ep = await self._resolve_live_credentials(uid)
+            ws = DeltaWebSocketManager(
+                ws_public_url=ep["ws_public_url"],
+                ws_private_url=ep["ws_private_url"],
+                api_key=api_key,
+                api_secret=api_secret,
+                on_quote=lambda q: self.enqueue_market_quote(q, source_env=target),
+                on_orderbook=self.handle_orderbook,
+                on_private_event=lambda ch, p, u=uid: self.handle_private_event(target, ch, p, user_id=u),
+                on_reconnect=lambda: self._on_ws_reconnect(target, user_id=uid),
+                time_offset_fn=lambda u=uid: (
+                    self.user_rest_adapters[u].server_time_offset_sec
+                    if u in self.user_rest_adapters and hasattr(self.user_rest_adapters[u], "server_time_offset_sec")
+                    else 0
+                ),
+                audit_buffer=self.audit_buffer,
+            )
+            if extra_symbols:
+                ws.subscribed_symbols.update(extra_symbols)
+            self.ws_managers[target] = ws
+            self.user_ws_managers[uid] = ws
+            await ws.start()
+            return ws
+
+        if extra_symbols and target in self.ws_managers:
+            pub_ws = self.ws_managers[target]
+            for sym in extra_symbols:
+                await pub_ws.ensure_symbol_subscribed(sym)
+
+        if uid in self.user_ws_managers:
+            return self.user_ws_managers[uid]
+
+        api_key, api_secret, ep = await self._resolve_live_credentials(uid)
+        priv_ws = DeltaWebSocketManager(
+            ws_public_url="",
             ws_private_url=ep["ws_private_url"],
             api_key=api_key,
             api_secret=api_secret,
-            on_quote=lambda q: self.enqueue_market_quote(q, source_env=target),
-            on_orderbook=self.handle_orderbook,
-            on_private_event=lambda ch, p: self.handle_private_event(target, ch, p),
-            on_reconnect=lambda: self._on_ws_reconnect(target),
-            time_offset_fn=lambda: (
-                self.rest_adapters[target].server_time_offset_sec if target in self.rest_adapters else 0
+            on_private_event=lambda ch, p, u=uid: self.handle_private_event(target, ch, p, user_id=u),
+            on_reconnect=lambda u=uid: self._on_ws_reconnect(target, user_id=u),
+            time_offset_fn=lambda u=uid: (
+                self.user_rest_adapters[u].server_time_offset_sec
+                if u in self.user_rest_adapters and hasattr(self.user_rest_adapters[u], "server_time_offset_sec")
+                else 0
             ),
             audit_buffer=self.audit_buffer,
         )
-        if extra_symbols:
-            ws.subscribed_symbols.update(extra_symbols)
-        self.ws_managers[target] = ws
-        await ws.start()
-        return ws
+        self.user_ws_managers[uid] = priv_ws
+        await priv_ws.start()
+        return priv_ws
 
-    async def restart_ws(self, env: EnvironmentProfile = EnvironmentProfile.INDIA_MAINNET) -> None:
+    async def restart_ws(
+        self, env: EnvironmentProfile = EnvironmentProfile.INDIA_MAINNET, user_id: str | None = None
+    ) -> None:
         target = EnvironmentProfile.INDIA_MAINNET
-        old = self.ws_managers.pop(target, None)
+        uid = user_id or DEFAULT_ADMIN_USER_ID
+        if uid == DEFAULT_ADMIN_USER_ID:
+            old = self.ws_managers.pop(target, None)
+            self.user_ws_managers.pop(uid, None)
+        else:
+            old = self.user_ws_managers.pop(uid, None)
+
         extra_syms: set[str] = set()
         if old is not None:
             extra_syms = set(old.subscribed_symbols)
             await old.stop()
-        bots = await self.repo.list_bots(environment=target.value)
+        bots = await self.repo.list_bots(
+            environment=target.value, user_id=uid if uid != DEFAULT_ADMIN_USER_ID else None
+        )
         for b in bots:
             if b.status != BotStatus.STOPPED:
                 extra_syms.add(b.symbol)
-        await self._ensure_ws_started(target, extra_symbols=extra_syms)
+        await self._ensure_ws_started(target, extra_symbols=extra_syms, user_id=uid)
 
-    async def _on_ws_reconnect(self, env: EnvironmentProfile) -> None:
+    async def _on_ws_reconnect(self, env: EnvironmentProfile, user_id: str | None = None) -> None:
         try:
-            bots = await self.repo.list_bots(environment=env.value)
+            bots = await self.repo.list_bots(environment=env.value, user_id=user_id)
             coros = [self._reconcile_one_bot(bot, run_startup_catchup=True) for bot in bots if bot.status != BotStatus.STOPPED]
             if coros:
                 await asyncio.gather(*coros, return_exceptions=True)
         except Exception as exc:
+            logger.warning("WS reconnect reconciliation warning: %s", exc)
             logger.warning("WS reconnect reconcile warning: %s", exc)
 
     async def _leader_heartbeat_loop(self) -> None:
@@ -687,16 +860,19 @@ class BotOrchestrator:
         if targets:
             await asyncio.gather(*(self._evaluate_bot_on_quote(bid, quote) for bid in targets), return_exceptions=True)
 
-    async def handle_private_event(self, env: EnvironmentProfile, channel: str, payload: dict[str, Any]) -> None:
+    async def handle_private_event(
+        self, env: EnvironmentProfile, channel: str, payload: dict[str, Any], user_id: str | None = None
+    ) -> None:
+        uid = user_id or DEFAULT_ADMIN_USER_ID
         raw_items = payload.get("result")
         items: list[dict[str, Any]] = (
             raw_items if isinstance(raw_items, list) else ([raw_items] if isinstance(raw_items, dict) else [payload])
         )
         if channel == "user_trades":
-            self.invalidate_wallet_cache(env)
+            self.invalidate_wallet_cache(env, user_id=uid)
             for item in items:
                 if isinstance(item, dict):
-                    await self._process_exchange_fill(env, item)
+                    await self._process_exchange_fill(env, item, user_id=uid)
         elif channel == "orders":
             for item in items:
                 if not isinstance(item, dict):
@@ -706,17 +882,17 @@ class BotOrchestrator:
                 ex_oid = str(item.get("id") or "")
                 if state in {"filled", "closed"}:
                     ord_rec = (
-                        (await self.repo.get_order_by_client_id(coid) if coid else None)
-                        or (await self.repo.get_order_by_exchange_id(ex_oid) if ex_oid else None)
+                        (await self.repo.get_order_by_client_id(coid, user_id=uid) if coid else None)
+                        or (await self.repo.get_order_by_exchange_id(ex_oid, user_id=uid) if ex_oid else None)
                     )
                     if ord_rec and ord_rec.state != "closed":
                         self._schedule_debounced_reconcile(
-                            ord_rec.bot_id, delay=1.5, watch_order_id=ord_rec.exchange_order_id
+                            ord_rec.bot_id, delay=1.5, watch_order_id=ord_rec.exchange_order_id, user_id=uid
                         )
         elif channel == "positions":
-            self.invalidate_wallet_cache(env)
+            self.invalidate_wallet_cache(env, user_id=uid)
             now_pos = datetime.now(timezone.utc)
-            bots = await self.repo.list_bots_fast(environment=env.value)
+            bots = await self.repo.list_bots_fast(environment=env.value, user_id=uid)
             by_pid = {
                 b.product_id: b
                 for b in bots
@@ -729,12 +905,13 @@ class BotOrchestrator:
                 exch_size = max(0, int(Decimal(str(item.get("size", 0)))))
                 if pid >= 0:
                     self._live_exch_size[(env, pid)] = (exch_size, now_pos)
+                    self._user_live_exch_size[(uid, pid)] = (exch_size, now_pos)
                 bot = by_pid.get(pid)
                 if bot is None:
                     continue
                 if exch_size != bot.exchange_net_position.net_contracts:
                     self._schedule_debounced_reconcile(
-                        bot.bot_id, delay=1.0, expected_exch_size=exch_size
+                        bot.bot_id, delay=1.0, expected_exch_size=exch_size, user_id=uid
                     )
 
     def _schedule_debounced_reconcile(
@@ -743,6 +920,7 @@ class BotOrchestrator:
         delay: float = 1.5,
         watch_order_id: str | None = None,
         expected_exch_size: int | None = None,
+        user_id: str | None = None,
     ) -> None:
         existing = self._reconcile_debounce_tasks.get(bot_id)
         if existing and not existing.done():
@@ -753,13 +931,13 @@ class BotOrchestrator:
                 await asyncio.sleep(delay)
                 if not self._running or not self.has_leader_lock:
                     return
-                latest = await self.repo.get_bot(bot_id)
+                latest = await self.repo.get_bot(bot_id, user_id=user_id)
                 if not latest or latest.status in {BotStatus.STOPPED, BotStatus.CONTRACT_SIZE_HALTED}:
                     return
                 if expected_exch_size is not None and latest.exchange_net_position.net_contracts == expected_exch_size:
                     return
                 if watch_order_id and expected_exch_size is None:
-                    rec = await self.repo.get_order_by_exchange_id(watch_order_id)
+                    rec = await self.repo.get_order_by_exchange_id(watch_order_id, user_id=latest.user_id)
                     if rec and rec.state == "closed":
                         return
                 await self._trigger_bot_reconcile(bot_id)
@@ -779,51 +957,54 @@ class BotOrchestrator:
             return
         await self._reconcile_one_bot(bot, run_startup_catchup=False)
 
-    async def _process_exchange_fill(self, env: EnvironmentProfile, fill: dict[str, Any]) -> None:
+    async def _process_exchange_fill(
+        self, env: EnvironmentProfile, fill: dict[str, Any], user_id: str | None = None
+    ) -> None:
+        uid = user_id or DEFAULT_ADMIN_USER_ID
         meta = fill.get("meta_data") if isinstance(fill.get("meta_data"), dict) else {}
         coid = str(fill.get("client_order_id") or meta.get("client_order_id") or "")
         ex_oid = str(fill.get("order_id") or "")
         order_rec = (
-            (await self.repo.get_order_by_client_id(coid) if coid else None)
-            or (await self.repo.get_order_by_exchange_id(ex_oid) if ex_oid else None)
+            (await self.repo.get_order_by_client_id(coid, user_id=uid) if coid else None)
+            or (await self.repo.get_order_by_exchange_id(ex_oid, user_id=uid) if ex_oid else None)
         )
         if not order_rec:
             if coid.startswith("b1_"):
-                bots = await self.repo.list_bots(environment=env.value)
+                bots = await self.repo.list_bots(environment=env.value, user_id=uid)
                 matched_bot = next((b for b in bots if coid.startswith(bot_order_prefix(b.bot_id))), None)
                 if matched_bot is not None:
                     async with self._get_bot_lock(matched_bot.bot_id):
                         order_rec = (
-                            (await self.repo.get_order_by_client_id(coid) if coid else None)
-                            or (await self.repo.get_order_by_exchange_id(ex_oid) if ex_oid else None)
+                            (await self.repo.get_order_by_client_id(coid, user_id=uid) if coid else None)
+                            or (await self.repo.get_order_by_exchange_id(ex_oid, user_id=uid) if ex_oid else None)
                         )
                         if order_rec is not None:
-                            bot = await self.repo.get_bot(matched_bot.bot_id)
+                            bot = await self.repo.get_bot(matched_bot.bot_id, user_id=uid)
                             product = self.products.get(matched_bot.symbol)
                             if bot and product:
-                                open_lots = await self.repo.list_lots(bot.bot_id, only_open=True)
+                                open_lots = await self.repo.list_lots(bot.bot_id, only_open=True, user_id=bot.user_id)
                                 filled_now = await self._process_exchange_fill_locked(
                                     env, fill, bot, open_lots, order_rec, product
                                 )
                                 await self.repo.save_bot(bot)
                                 if filled_now:
-                                    self._schedule_debounced_reconcile(bot.bot_id, delay=0.5)
+                                    self._schedule_debounced_reconcile(bot.bot_id, delay=0.5, user_id=bot.user_id)
                                 return
-                    self._schedule_debounced_reconcile(matched_bot.bot_id, delay=0.5)
+                    self._schedule_debounced_reconcile(matched_bot.bot_id, delay=0.5, user_id=uid)
             return
 
-        bot = await self.repo.get_bot(order_rec.bot_id)
+        bot = await self.repo.get_bot(order_rec.bot_id, user_id=order_rec.user_id)
         product = self.products.get(order_rec.symbol)
         if not bot or not product:
             return
 
         async with self._get_bot_lock(bot.bot_id):
-            open_lots = await self.repo.list_lots(bot.bot_id, only_open=True)
+            open_lots = await self.repo.list_lots(bot.bot_id, only_open=True, user_id=bot.user_id)
             filled_now = await self._process_exchange_fill_locked(env, fill, bot, open_lots, order_rec, product)
             await self.repo.save_bot(bot)
             if filled_now and bot.status != BotStatus.STOPPED:
                 try:
-                    adapter = await self.get_adapter(bot.environment)
+                    adapter = await self.get_adapter(bot.environment, user_id=bot.user_id)
                     quote_live = (
                         self.quotes_by_env.get((bot.environment, bot.symbol))
                         or self.quotes.get(bot.symbol)
@@ -837,7 +1018,7 @@ class BotOrchestrator:
                     )
                     raw_open_orders, (avail_inr, _), pos_res = await asyncio.gather(
                         adapter.get_open_orders(product_id=bot.product_id),
-                        self.get_cached_wallet_balance_inr(bot.environment, adapter, force=True),
+                        self.get_cached_wallet_balance_inr(bot.environment, adapter, force=True, user_id=bot.user_id),
                         adapter.get_position(product_id=bot.product_id),
                     )
                     open_orders = [
@@ -849,17 +1030,20 @@ class BotOrchestrator:
                     if pos_res is not None:
                         exch_size = max(0, int(Decimal(str(pos_res.get("size", 0)))))
                         self._live_exch_size[(bot.environment, bot.product_id)] = (exch_size, datetime.now(timezone.utc))
+                        self._user_live_exch_size[(bot.user_id, bot.product_id)] = (exch_size, datetime.now(timezone.utc))
                         total_held = exch_size
                     else:
                         total_held = local_held
                     allow_buys = (
-                        bot.status not in {BotStatus.PAUSED, BotStatus.STOPPED, BotStatus.UPPER_LIMIT_SELL_ONLY}
+                        bot.status not in {BotStatus.PAUSED, BotStatus.CONTRACT_SIZE_HALTED, BotStatus.STOPPED, BotStatus.UPPER_LIMIT_SELL_ONLY}
                         and (bot.max_buy_price_usd is None or quote_live.ltp <= bot.max_buy_price_usd)
                     )
 
                     async def _post_fill_fresh_wallet() -> Decimal:
                         try:
-                            av, _ = await self.get_cached_wallet_balance_inr(bot.environment, adapter, force=True)
+                            av, _ = await self.get_cached_wallet_balance_inr(
+                                bot.environment, adapter, force=True, user_id=bot.user_id
+                            )
                             bot.margin_state_inr.wallet_available_inr = av
                             return av
                         except Exception:
@@ -887,7 +1071,7 @@ class BotOrchestrator:
                     )
                     await self.repo.save_bot(bot)
                     if grid_res["needs_reconcile"] or grid_res["any_fill"] or (pos_res is not None and total_held != local_held):
-                        self._schedule_debounced_reconcile(bot.bot_id, delay=0.2)
+                        self._schedule_debounced_reconcile(bot.bot_id, delay=0.2, user_id=bot.user_id)
                 except Exception as exc:
                     logger.warning("Post-fill 5x5 grid shift warning for %s: %s", bot.bot_id, exc)
 
@@ -905,8 +1089,8 @@ class BotOrchestrator:
         ex_oid = str(fill.get("order_id") or "")
         if order_rec is None:
             order_rec = (
-                (await self.repo.get_order_by_client_id(coid) if coid else None)
-                or (await self.repo.get_order_by_exchange_id(ex_oid) if ex_oid else None)
+                (await self.repo.get_order_by_client_id(coid, user_id=bot.user_id) if coid else None)
+                or (await self.repo.get_order_by_exchange_id(ex_oid, user_id=bot.user_id) if ex_oid else None)
             )
         if not order_rec or (order_rec.state == "closed" and order_rec.unfilled_size == 0):
             return False
@@ -926,6 +1110,7 @@ class BotOrchestrator:
             TradeFill(
                 fill_id=fid,
                 bot_id=bot.bot_id,
+                user_id=bot.user_id,
                 lot_id=order_rec.lot_id,
                 client_order_id=coid or order_rec.client_order_id,
                 exchange_order_id=ex_oid or order_rec.exchange_order_id or "",
@@ -942,7 +1127,7 @@ class BotOrchestrator:
         if not recorded:
             return False
 
-        self.invalidate_wallet_cache(env)
+        self.invalidate_wallet_cache(env, user_id=bot.user_id)
         quote = self.quotes.get(bot.symbol) or MarketQuote(
             symbol=bot.symbol, ltp=px, mark_price=px, best_bid=px, best_ask=px
         )
@@ -961,8 +1146,14 @@ class BotOrchestrator:
             await self.broadcast(
                 {
                     "event": "lot_added",
-                    "data": {"bot_id": bot.bot_id, "lot_id": lot.lot_id, "entry_price": decimal_str(px)},
-                }
+                    "data": {
+                        "bot_id": bot.bot_id,
+                        "user_id": bot.user_id,
+                        "lot_id": lot.lot_id,
+                        "entry_price": decimal_str(px),
+                    },
+                },
+                user_id=bot.user_id,
             )
             return True
 
@@ -986,6 +1177,7 @@ class BotOrchestrator:
             {
                 "event_id": f"pnl_{uuid4().hex[:10]}",
                 "bot_id": bot.bot_id,
+                "user_id": bot.user_id,
                 "lot_id": ep.lot_id,
                 "environment": bot.environment.value,
                 "symbol": bot.symbol,
@@ -996,16 +1188,19 @@ class BotOrchestrator:
             }
         )
         self._account_cache.pop(bot.environment, None)
+        self._user_account_cache.pop(bot.user_id, None)
         await self.broadcast(
             {
                 "event": "lot_subtracted_profit",
                 "data": {
                     "bot_id": bot.bot_id,
+                    "user_id": bot.user_id,
                     "lot_id": ep.lot_id,
                     "exit_price": decimal_str(px),
                     "net_pnl_inr": decimal_str(ep.net_pnl_inr),
                 },
-            }
+            },
+            user_id=bot.user_id,
         )
         return True
 
@@ -1065,8 +1260,8 @@ class BotOrchestrator:
                 product = self.products.get(bot.symbol)
                 if not product:
                     return
-                adapter = await self.get_adapter(bot.environment)
-                open_lots = await self.repo.list_lots(bot_id, only_open=True)
+                adapter = await self.get_adapter(bot.environment, user_id=bot.user_id)
+                open_lots = await self.repo.list_lots(bot_id, only_open=True, user_id=bot.user_id)
                 book = self.orderbooks.get(bot.symbol)
                 now = datetime.now(timezone.utc)
 
@@ -1074,13 +1269,20 @@ class BotOrchestrator:
                     await self.broadcast(
                         {
                             "event": "bot_status_changed",
-                            "data": {"bot_id": bot.bot_id, "status": BotStatus.CONTRACT_SIZE_HALTED.value},
-                        }
+                            "data": {
+                                "bot_id": bot.bot_id,
+                                "user_id": bot.user_id,
+                                "status": BotStatus.CONTRACT_SIZE_HALTED.value,
+                            },
+                        },
+                        user_id=bot.user_id,
                     )
                     return
 
                 try:
-                    wallet_avail, _ = await self.get_cached_wallet_balance_inr(bot.environment, adapter)
+                    wallet_avail, _ = await self.get_cached_wallet_balance_inr(
+                        bot.environment, adapter, user_id=bot.user_id
+                    )
                 except Exception:
                     wallet_avail = bot.margin_state_inr.wallet_available_inr
                 bot.margin_state_inr.wallet_available_inr = wallet_avail
@@ -1111,6 +1313,7 @@ class BotOrchestrator:
                         ExecutionPoint(
                             event_id=f"exec_{uuid4().hex[:10]}",
                             bot_id=bot.bot_id,
+                            user_id=bot.user_id,
                             action=plan.promote_action_type or "RALLY_TRAIL",
                             net_contracts_after=bot.exchange_net_position.net_contracts,
                             execution_price_usd=quote.ltp,
@@ -1164,7 +1367,7 @@ class BotOrchestrator:
                     async def _fresh_wallet() -> Decimal:
                         try:
                             av, _ = await self.get_cached_wallet_balance_inr(
-                                bot.environment, adapter, force=True
+                                bot.environment, adapter, force=True, user_id=bot.user_id
                             )
                             bot.margin_state_inr.wallet_available_inr = av
                             return av
@@ -1291,10 +1494,13 @@ class BotOrchestrator:
             except Exception:
                 pass
 
-    async def broadcast(self, event: dict[str, Any]) -> None:
+    async def broadcast(self, event: dict[str, Any], user_id: str | None = None) -> None:
         if not self.ui_subscribers:
             return
+        target_uid = user_id or (event.get("data", {}).get("user_id") if isinstance(event.get("data"), dict) else None)
         for queue in list(self.ui_subscribers):
+            if target_uid and self.ui_subscriber_users.get(queue) and self.ui_subscriber_users.get(queue) != target_uid:
+                continue
             if queue.full():
                 try:
                     queue.get_nowait()

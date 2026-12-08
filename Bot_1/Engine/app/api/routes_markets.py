@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from app.api import json_safe
 from app.api.auth import require_api_auth
+from app.models.domain import DEFAULT_ADMIN_USER_ID
 
 router = APIRouter(prefix="/api/v1/markets", tags=["markets"], dependencies=[Depends(require_api_auth)])
 
@@ -17,7 +18,7 @@ async def list_products(request: Request, refresh: bool = False) -> dict:
     orch = request.app.state.orchestrator
     if refresh or not orch.products:
         try:
-            adapter = await orch.get_adapter(orch.active_env)
+            adapter = await orch.get_adapter(orch.active_env, user_id=DEFAULT_ADMIN_USER_ID)
             products = await adapter.get_products()
             for p in products:
                 orch.products[p.symbol] = p
@@ -46,7 +47,7 @@ async def get_candles(
     now_s = int(time.time())
     end_ts = end or now_s
     start_ts = start or (end_ts - 7 * 86400)
-    adapter = await orch.get_adapter(orch.active_env)
+    adapter = await orch.get_adapter(orch.active_env, user_id=DEFAULT_ADMIN_USER_ID)
     try:
         candles = await adapter.get_candles(symbol, resolution, start_ts, end_ts)
     except Exception as exc:

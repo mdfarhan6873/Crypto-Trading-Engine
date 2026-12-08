@@ -1,4 +1,4 @@
-"""Real-time WebSocket stream pushing live ticks, lot lines, and health events to Next.js UI."""
+"""Real-time WebSocket stream pushing per-user live ticks, lot lines, and health events to Next.js UI."""
 
 from __future__ import annotations
 
@@ -6,20 +6,22 @@ import asyncio
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
-from app.api.auth import is_ws_authorized
+from app.api.auth import resolve_ws_user
 
 router = APIRouter(tags=["stream"])
 
 
 @router.websocket("/api/v1/stream")
 async def stream_updates(websocket: WebSocket) -> None:
-    if not is_ws_authorized(websocket):
+    user = await resolve_ws_user(websocket)
+    if user is None:
         await websocket.close(code=1008, reason="Unauthorized")
         return
     await websocket.accept()
     orch = websocket.app.state.orchestrator
     queue: asyncio.Queue = asyncio.Queue(maxsize=200)
     orch.ui_subscribers.add(queue)
+    orch.ui_subscriber_users[queue] = user.user_id
     try:
         while True:
             try:
@@ -31,3 +33,4 @@ async def stream_updates(websocket: WebSocket) -> None:
         pass
     finally:
         orch.ui_subscribers.discard(queue)
+        orch.ui_subscriber_users.pop(queue, None)

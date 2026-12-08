@@ -150,6 +150,7 @@ async def ensure_bot_contract_size_safe(
         await repo.log_event(
             SystemEvent(
                 event_id=f"evt_{uuid4().hex[:10]}",
+                user_id=bot.user_id,
                 severity="CRITICAL",
                 category="CONTRACT_SIZE_HALTED",
                 bot_id=bot.bot_id,
@@ -250,8 +251,8 @@ async def reconcile_bot_with_exchange(
             continue
 
         ord_rec = (
-            (await repo.get_order_by_client_id(coid) if coid else None)
-            or (await repo.get_order_by_exchange_id(ex_oid) if ex_oid else None)
+            (await repo.get_order_by_client_id(coid, user_id=bot.user_id) if coid else None)
+            or (await repo.get_order_by_exchange_id(ex_oid, user_id=bot.user_id) if ex_oid else None)
         )
         if ord_rec is not None and ord_rec.state == "closed" and ord_rec.unfilled_size == 0:
             continue
@@ -268,6 +269,7 @@ async def reconcile_bot_with_exchange(
         trade = TradeFill(
             fill_id=fid,
             bot_id=bot.bot_id,
+            user_id=bot.user_id,
             client_order_id=coid or None,
             exchange_order_id=ex_oid,
             environment=bot.environment,
@@ -318,6 +320,7 @@ async def reconcile_bot_with_exchange(
                 {
                     "event_id": f"pnl_{uuid4().hex[:10]}",
                     "bot_id": bot.bot_id,
+                    "user_id": bot.user_id,
                     "lot_id": ep.lot_id,
                     "environment": bot.environment.value,
                     "symbol": bot.symbol,
@@ -348,6 +351,7 @@ async def reconcile_bot_with_exchange(
                     {
                         "event_id": f"pnl_{uuid4().hex[:10]}",
                         "bot_id": bot.bot_id,
+                        "user_id": bot.user_id,
                         "lot_id": matched_lot.lot_id,
                         "environment": bot.environment.value,
                         "symbol": bot.symbol,
@@ -483,7 +487,7 @@ async def reconcile_bot_with_exchange(
                 and (not s.exchange_order_id or s.exchange_order_id not in open_oids)
             ]
             for coid in missing_sell_coids:
-                rec = await repo.get_order_by_client_id(coid)
+                rec = await repo.get_order_by_client_id(coid, user_id=bot.user_id)
                 if rec is not None and rec.state == "closed":
                     settled_coids_to_prune.add(coid)
                     continue
@@ -561,6 +565,7 @@ async def reconcile_bot_with_exchange(
             ExecutionPoint(
                 event_id=f"exec_{uuid4().hex[:10]}",
                 bot_id=bot.bot_id,
+                user_id=bot.user_id,
                 action="EXTERNAL_SYNC",
                 contracts_delta=-(local_qty - exch_long_qty),
                 net_contracts_after=exch_long_qty,
@@ -573,6 +578,7 @@ async def reconcile_bot_with_exchange(
         await repo.log_event(
             SystemEvent(
                 event_id=f"evt_{uuid4().hex[:10]}",
+                user_id=bot.user_id,
                 severity="WARN",
                 category="RECONCILIATION",
                 bot_id=bot.bot_id,
@@ -683,6 +689,7 @@ async def reconcile_bot_with_exchange(
                             client_order_id=coid,
                             exchange_order_id=lot.exit_order_id,
                             bot_id=bot.bot_id,
+                            user_id=bot.user_id,
                             lot_id=lot.lot_id,
                             environment=bot.environment,
                             symbol=bot.symbol,
@@ -751,6 +758,7 @@ async def reconcile_bot_with_exchange(
                             client_order_id=coid,
                             exchange_order_id=ex_id,
                             bot_id=bot.bot_id,
+                            user_id=bot.user_id,
                             lot_id=None if bot.strategy_config.strategy_mode == "RECORDED_POINT_GRID" else lot.lot_id,
                             environment=bot.environment,
                             symbol=bot.symbol,

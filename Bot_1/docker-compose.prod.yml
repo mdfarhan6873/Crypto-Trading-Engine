@@ -39,10 +39,12 @@ services:
       - REDIS_URL=redis://redis:6379/0
       - ENGINE_HOST=0.0.0.0
       - ENGINE_PORT=8001
+      - BOT1_VAULT_KEY_PATH=/app/vault/.bot1_vault.key
     ports:
       - "127.0.0.1:8001:8001"
     volumes:
       - ./Engine/.env:/app/.env:ro
+      - bot1_vault_data:/app/vault
     healthcheck:
       test:
         [
@@ -80,6 +82,7 @@ services:
 
 volumes:
   bot1_prod_redis_data:
+  bot1_vault_data:
   bot1_caddy_data:
   bot1_caddy_config:
 

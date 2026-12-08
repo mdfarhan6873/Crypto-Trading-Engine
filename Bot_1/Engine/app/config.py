@@ -37,6 +37,13 @@ class Settings(BaseSettings):
     allowed_origins: str = Field(default="http://localhost:3001,http://127.0.0.1:3001")
     dashboard_auth_token: str = Field(default="")
 
+    # Multi-user registration & initial Admin migration settings
+    registration_invite_code: str = Field(default="")
+    initial_admin_email: str = Field(default="admin@bot1.local")
+    initial_admin_password: str = Field(default="")
+    initial_admin_name: str = Field(default="Admin")
+    auth_token_ttl_hours: int = Field(default=168)
+
     # Live execution environment (Delta Exchange India Mainnet)
     active_environment: EnvironmentName = Field(default="INDIA_MAINNET")
 
@@ -68,6 +75,39 @@ class Settings(BaseSettings):
         if val is not None and val != "":
             return val
         return (os.environ.get("DASHBOARD_AUTH_TOKEN") or self.dashboard_auth_token or "").strip()
+
+    def get_registration_invite_code(self) -> str:
+        env_map = self._read_env_file_map()
+        val = env_map.get("REGISTRATION_INVITE_CODE")
+        if val is not None and val != "":
+            return val.strip()
+        return (os.environ.get("REGISTRATION_INVITE_CODE") or self.registration_invite_code or "").strip()
+
+    def get_initial_admin_config(self) -> tuple[str, str, str]:
+        env_map = self._read_env_file_map()
+        email = (
+            env_map.get("INITIAL_ADMIN_EMAIL")
+            or os.environ.get("INITIAL_ADMIN_EMAIL")
+            or self.initial_admin_email
+            or "admin@bot1.local"
+        ).strip().lower()
+        password = (
+            env_map.get("INITIAL_ADMIN_PASSWORD")
+            or os.environ.get("INITIAL_ADMIN_PASSWORD")
+            or self.initial_admin_password
+            or ""
+        ).strip()
+        name = (
+            env_map.get("INITIAL_ADMIN_NAME")
+            or os.environ.get("INITIAL_ADMIN_NAME")
+            or self.initial_admin_name
+            or "Admin"
+        ).strip()
+        return email, password, name
+
+    def is_multi_user_configured(self) -> bool:
+        _, admin_pw, _ = self.get_initial_admin_config()
+        return bool(self.get_dashboard_auth_token() or self.get_registration_invite_code() or admin_pw)
 
     def _read_env_file_map(self, env_path: Path | None = None) -> dict[str, str]:
         path = env_path or ENV_FILE_PATH

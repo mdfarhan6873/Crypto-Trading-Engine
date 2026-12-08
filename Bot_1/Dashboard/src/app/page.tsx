@@ -1,8 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { KeyRound, Lock, RefreshCw, Terminal } from "lucide-react";
+import { RefreshCw, Terminal } from "lucide-react";
+import { AuthGate } from "@/components/AuthGate";
 import { BotWorkspaceCard } from "@/components/BotWorkspaceCard";
+import { ConnectExchangeView } from "@/components/ConnectExchangeView";
 import { CreateBotPanel } from "@/components/CreateBotPanel";
 import { FullscreenChartView } from "@/components/FullscreenChartView";
 import { LiveSystemHeader } from "@/components/LiveSystemHeader";
@@ -13,15 +15,24 @@ import {
   getEngineHttpUrl,
   getEngineToken,
   getStreamWsUrl,
-  setEngineToken,
 } from "@/lib/api";
 import { formatInr, formatUsdSmart } from "@/lib/envMeta";
-import type { AccountOverview, BotDocument, ExecutionPoint, MarketQuote, PositionLot } from "@/lib/types";
+import type {
+  AccountOverview,
+  AuthSessionResponse,
+  AuthUser,
+  BotDocument,
+  ExecutionPoint,
+  MarketQuote,
+  PositionLot,
+} from "@/lib/types";
 
 export default function LiveGridCommandCenterPage() {
   const [health, setHealth] = useState<Record<string, unknown> | null>(null);
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
   const [account, setAccount] = useState<AccountOverview | null>(null);
   const [credInfo, setCredInfo] = useState<Record<string, unknown> | null>(null);
+  const [credLoaded, setCredLoaded] = useState(false);
   const [bots, setBots] = useState<BotDocument[]>([]);
   const [quotes, setQuotes] = useState<Record<string, MarketQuote>>({});
   const [initialLoading, setInitialLoading] = useState(true);
@@ -30,9 +41,7 @@ export default function LiveGridCommandCenterPage() {
 
   const [authRequired, setAuthRequired] = useState(false);
   const [authLocked, setAuthLocked] = useState(false);
-  const [tokenInput, setTokenInput] = useState("");
   const [authError, setAuthError] = useState<string | null>(null);
-  const [unlocking, setUnlocking] = useState(false);
 
   // Wireframe 3-View Navigation State:
   // View 1 (Default): expandedBotId=null, fullscreenData=null -> 2-col Grid (Bots stack + Create Bot)
@@ -59,17 +68,26 @@ export default function LiveGridCommandCenterPage() {
         const savedToken = getEngineToken();
         if (savedToken) {
           clearEngineToken();
-          setAuthError("Invalid or expired dashboard token — please re-enter DASHBOARD_AUTH_TOKEN.");
+          setAuthError("Session expired or invalid — please sign in again.");
         }
         setAuthLocked(true);
+        setCurrentUser(null);
         setBots([]);
         setAccount(null);
         setCredInfo(null);
+        setCredLoaded(false);
+        setQuotes({});
+        setExpandedBotId(null);
+        setFullscreenData(null);
         setError(null);
         return;
       }
 
-      const [bRes, aRes, cRes] = await Promise.all([
+      const [meRes, bRes, aRes, cRes] = await Promise.all([
+        engineApi.getMe().catch((err) => {
+          if (err instanceof ApiAuthError) throw err;
+          return null;
+        }),
         engineApi.listBots("INDIA_MAINNET"),
         engineApi.getAccountOverview(forceRefresh).catch((err) => {
           if (err instanceof ApiAuthError) throw err;
@@ -82,10 +100,15 @@ export default function LiveGridCommandCenterPage() {
       ]);
       setAuthLocked(false);
       setAuthError(null);
+      setCurrentUser(meRes?.user ?? null);
       setBots(bRes.bots || []);
       if (aRes) setAccount(aRes);
       if (cRes && Array.isArray(cRes.profiles) && cRes.profiles.length > 0) {
         setCredInfo(cRes.profiles[0]);
+        setCredLoaded(true);
+      } else {
+        setCredInfo(null);
+        setCredLoaded(false);
       }
       setError(null);
     } catch (err) {
@@ -93,7 +116,13 @@ export default function LiveGridCommandCenterPage() {
         clearEngineToken();
         setAuthRequired(true);
         setAuthLocked(true);
-        setAuthError(err.message || "Invalid or missing dashboard auth token");
+        setCurrentUser(null);
+        setBots([]);
+        setAccount(null);
+        setCredInfo(null);
+        setCredLoaded(false);
+        setQuotes({});
+        setAuthError(err.message || "Session expired — please sign in again");
         setError(null);
       } else {
         setError(err instanceof Error ? err.message : `Unable to connect to Python Engine at ${getEngineHttpUrl()}`);
@@ -158,28 +187,33 @@ export default function LiveGridCommandCenterPage() {
     };
   }, [loadAll, initialLoading, authRequired, authLocked]);
 
-  const handleUnlockEngine = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleaned = tokenInput.trim();
-    if (!cleaned) {
-      setAuthError("Please enter your DASHBOARD_AUTH_TOKEN.");
-      return;
-    }
-    setUnlocking(true);
+  const handleAuthenticated = async (session: AuthSessionResponse) => {
+    setCurrentUser(session.user);
+    setAuthLocked(false);
     setAuthError(null);
-    setEngineToken(cleaned);
+    setCredLoaded(false);
+    setQuotes({});
+    setBots([]);
+    setAccount(null);
+    setExpandedBotId(null);
+    setFullscreenData(null);
     await loadAll(true, false);
-    setUnlocking(false);
   };
 
-  const handleLockEngine = () => {
+  const handleLogout = async () => {
     clearEngineToken();
-    setAuthLocked(true);
+    setCurrentUser(null);
     setBots([]);
     setAccount(null);
     setCredInfo(null);
-    setTokenInput("");
+    setCredLoaded(false);
+    setQuotes({});
+    setExpandedBotId(null);
+    setFullscreenData(null);
+    setShowHoldingsStrip(false);
+    setAuthLocked(true);
     setAuthError(null);
+    await loadAll(false, false);
   };
 
   const handlePauseAll = async () => {
@@ -214,60 +248,34 @@ export default function LiveGridCommandCenterPage() {
   const expandedBot = expandedBotId ? bots.find((b) => b.bot_id === expandedBotId) || null : null;
   const fullscreenBot = fullscreenData ? bots.find((b) => b.bot_id === fullscreenData.botId) || null : null;
   const holdings = account?.holdings || [];
+  const needsExchangeOnboarding =
+    !authLocked && credLoaded && credInfo !== null && !Boolean(credInfo.has_credentials);
+
+  if (initialLoading && !authLocked) {
+    return (
+      <div className="mx-auto mt-14 max-w-md rounded-2xl border border-slate-200 bg-white p-8 text-center text-xs text-slate-500 shadow-sm">
+        Connecting to Delta Exchange India Quant Engine...
+      </div>
+    );
+  }
 
   if (authRequired && authLocked) {
     return (
-      <div className="mx-auto mt-14 max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-        <div className="flex items-center gap-2.5 text-slate-900">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-slate-900 text-amber-400">
-            <Lock className="h-5 w-5" />
-          </div>
-          <div>
-            <h1 className="text-base font-bold">Delta Live Engine Locked</h1>
-            <p className="text-xs text-slate-500">
-              Engine connected at <code className="font-mono-num text-slate-700">{getEngineHttpUrl()}</code>
-            </p>
-          </div>
-        </div>
+      <AuthGate
+        health={health}
+        initialError={authError}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
 
-        <form onSubmit={handleUnlockEngine} className="mt-5 space-y-3">
-          <div>
-            <label className="mb-1 block text-xs font-semibold text-slate-700">
-              Dashboard Auth Token (<code className="font-mono-num">DASHBOARD_AUTH_TOKEN</code>)
-            </label>
-            <div className="relative">
-              <KeyRound className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
-              <input
-                type="password"
-                value={tokenInput}
-                onChange={(e) => setTokenInput(e.target.value)}
-                placeholder="Paste your engine bearer token..."
-                autoFocus
-                className="w-full rounded-lg border border-slate-300 bg-slate-50 py-2 pl-9 pr-3 font-mono-num text-xs text-slate-900 focus:border-blue-500 focus:bg-white focus:outline-none"
-              />
-            </div>
-          </div>
-
-          {authError && (
-            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700">
-              {authError}
-            </div>
-          )}
-
-          <button
-            type="submit"
-            disabled={unlocking}
-            className="flex w-full items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
-          >
-            <Lock className="h-3.5 w-3.5" />
-            {unlocking ? "Verifying Token..." : "Unlock Live Dashboard"}
-          </button>
-        </form>
-
-        <p className="mt-4 text-[11px] leading-relaxed text-slate-500">
-          Your bots continue running 24/7 on the VPS Engine even while this browser UI is locked.
-        </p>
-      </div>
+  if (needsExchangeOnboarding) {
+    return (
+      <ConnectExchangeView
+        user={currentUser}
+        onConnected={() => loadAll(true, false)}
+        onLogout={handleLogout}
+      />
     );
   }
 
@@ -282,12 +290,14 @@ export default function LiveGridCommandCenterPage() {
         loading={syncing}
         showHoldings={showHoldingsStrip}
         authRequired={authRequired}
+        currentUser={currentUser}
         onToggleHoldings={() => setShowHoldingsStrip((s) => !s)}
         onRefresh={() => loadAll(true, false)}
         onPauseAll={handlePauseAll}
         onResumeAll={handleResumeAll}
         onAttachCoin={handleAttachCoin}
-        onLockEngine={handleLockEngine}
+        onLockEngine={handleLogout}
+        onLogout={handleLogout}
       />
 
       {error && (

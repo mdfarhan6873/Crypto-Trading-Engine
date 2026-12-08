@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from app.api import json_safe
-from app.api.auth import require_api_auth
+from app.api.auth import require_current_user
 from app.api.routes_trades import fetch_exchange_history_for_bot, parse_timestamp_us
 from app.core.backtest_runner import run_backtest
 from app.core.center_engine import (
@@ -39,6 +39,7 @@ from app.core.reconciler import (
     reconcile_bot_with_exchange,
 )
 from app.models.domain import (
+    DEFAULT_ADMIN_USER_ID,
     BotDocument,
     BotStatus,
     EnvironmentProfile,
@@ -47,10 +48,11 @@ from app.models.domain import (
     ProductSpec,
     StrategyConfig,
     SystemEvent,
+    UserAccount,
 )
 from app.utils.decimal_math import ZERO, effective_market_price, to_decimal
 
-router = APIRouter(prefix="/api/v1/bots", tags=["bots"], dependencies=[Depends(require_api_auth)])
+router = APIRouter(prefix="/api/v1/bots", tags=["bots"])
 
 
 class SimulateLadderRequest(BaseModel):
@@ -108,7 +110,11 @@ class CancelBotRequest(BaseModel):
 
 
 @router.post("/simulate-dip-ladder")
-async def simulate_ladder(request: Request, payload: SimulateLadderRequest) -> dict:
+async def simulate_ladder(
+    request: Request,
+    payload: SimulateLadderRequest,
+    _user: UserAccount = Depends(require_current_user),
+) -> dict:
     orch = request.app.state.orchestrator
     product = orch.products.get(payload.symbol)
     if product is None:
@@ -125,7 +131,11 @@ async def simulate_ladder(request: Request, payload: SimulateLadderRequest) -> d
 
 
 @router.post("/backtest")
-async def backtest_strategy(request: Request, payload: BacktestRequest) -> dict:
+async def backtest_strategy(
+    request: Request,
+    payload: BacktestRequest,
+    _user: UserAccount = Depends(require_current_user),
+) -> dict:
     orch = request.app.state.orchestrator
     product = orch.products.get(payload.symbol)
     if product is None:
@@ -133,7 +143,7 @@ async def backtest_strategy(request: Request, payload: BacktestRequest) -> dict:
 
     candles = payload.candles
     if not candles:
-        adapter = await orch.get_adapter(orch.active_env)
+        adapter = await orch.get_adapter(orch.active_env, user_id=DEFAULT_ADMIN_USER_ID)
         end_ts = int(time.time())
         start_ts = end_ts - payload.lookback_days * 86400
         candles = await adapter.get_candles(payload.symbol, payload.resolution, start_ts, end_ts)
@@ -154,12 +164,13 @@ async def exchange_preview(
     request: Request,
     symbol: str = "BTCUSD",
     environment: EnvironmentProfile | None = None,
+    user: UserAccount = Depends(require_current_user),
 ) -> dict:
     """Auto-fetch wallet INR balance and any pre-existing exchange position for Bot Creation preview."""
     orch = request.app.state.orchestrator
     target_env = environment or orch.active_env
     product = orch.products.get(symbol)
-    adapter = await orch.get_adapter(target_env)
+    adapter = await orch.get_adapter(target_env, user_id=user.user_id)
 
     avail_inr = ZERO
     total_inr = ZERO
@@ -169,7 +180,9 @@ async def exchange_preview(
     unrealized_pnl_inr = ZERO
 
     try:
-        avail_inr, total_inr = await orch.get_cached_wallet_balance_inr(target_env, adapter, force=True)
+        avail_inr, total_inr = await orch.get_cached_wallet_balance_inr(
+            target_env, adapter, force=True, user_id=user.user_id
+        )
         wallet_connected = True
     except Exception:
         pass
@@ -201,21 +214,29 @@ async def exchange_preview(
 
 
 @router.get("")
-async def list_bots(request: Request, environment: str | None = None) -> dict:
+async def list_bots(
+    request: Request,
+    environment: str | None = None,
+    user: UserAccount = Depends(require_current_user),
+) -> dict:
     orch = request.app.state.orchestrator
-    bots = await orch.repo.list_bots(environment=environment)
+    bots = await orch.repo.list_bots(environment=environment, user_id=user.user_id)
     return json_safe({"bots": bots})
 
 
 @router.post("")
-async def create_bot(request: Request, payload: CreateBotRequest) -> dict:
+async def create_bot(
+    request: Request,
+    payload: CreateBotRequest,
+    user: UserAccount = Depends(require_current_user),
+) -> dict:
     orch = request.app.state.orchestrator
     product = orch.products.get(payload.symbol)
     if product is None:
         raise HTTPException(status_code=404, detail=f"Unknown symbol: {payload.symbol}")
 
-    # Enforce 1 active bot per symbol on Live Delta India
-    existing_bots = await orch.repo.list_bots(environment=payload.environment.value)
+    # Enforce 1 active bot per symbol per Delta account
+    existing_bots = await orch.repo.list_bots(environment=payload.environment.value, user_id=user.user_id)
     conflict = next(
         (b for b in existing_bots if b.symbol == payload.symbol and b.status != BotStatus.STOPPED),
         None,
@@ -226,7 +247,14 @@ async def create_bot(request: Request, payload: CreateBotRequest) -> dict:
             detail=f"Active bot {conflict.bot_id} already owns {payload.symbol} in {payload.environment.value}.",
         )
 
-    adapter = await orch.get_adapter(payload.environment)
+    adapter = await orch.get_adapter(payload.environment, user_id=user.user_id)
+    if type(adapter).__name__ == "DeltaRestAdapter" and not (
+        getattr(adapter, "api_key", "") and getattr(adapter, "api_secret", "")
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Connect your Delta Exchange API Key and Secret before creating a bot.",
+        )
     if payload.ltp_source == "MANUAL_START_LTP" and payload.manual_start_ltp_usd:
         start_ltp = to_decimal(payload.manual_start_ltp_usd)
     else:
@@ -253,6 +281,7 @@ async def create_bot(request: Request, payload: CreateBotRequest) -> dict:
 
     bot = BotDocument(
         bot_id=bot_id,
+        user_id=user.user_id,
         name=payload.name,
         environment=payload.environment,
         symbol=payload.symbol,
@@ -274,6 +303,7 @@ async def create_bot(request: Request, payload: CreateBotRequest) -> dict:
         await orch.repo.log_event(
             SystemEvent(
                 event_id=f"evt_{uuid4().hex[:10]}",
+                user_id=user.user_id,
                 severity="WARN",
                 category="LEVERAGE_SET",
                 bot_id=bot_id,
@@ -281,12 +311,15 @@ async def create_bot(request: Request, payload: CreateBotRequest) -> dict:
             )
         )
     try:
-        avail_inr, _ = await orch.get_cached_wallet_balance_inr(payload.environment, adapter, force=True)
+        avail_inr, _ = await orch.get_cached_wallet_balance_inr(
+            payload.environment, adapter, force=True, user_id=user.user_id
+        )
         bot.margin_state_inr.wallet_available_inr = avail_inr
     except Exception as exc:
         await orch.repo.log_event(
             SystemEvent(
                 event_id=f"evt_{uuid4().hex[:10]}",
+                user_id=user.user_id,
                 severity="WARN",
                 category="WALLET_FETCH",
                 bot_id=bot_id,
@@ -296,9 +329,11 @@ async def create_bot(request: Request, payload: CreateBotRequest) -> dict:
 
     await orch.repo.save_bot(bot)
 
-    # Ensure WebSocket streams are active for this environment & symbol immediately
+    # Ensure WebSocket streams are active for this user & symbol immediately
     try:
-        ws_mgr = await orch._ensure_ws_started(payload.environment, extra_symbols={payload.symbol})
+        ws_mgr = await orch._ensure_ws_started(
+            payload.environment, extra_symbols={payload.symbol}, user_id=user.user_id
+        )
         await ws_mgr.ensure_symbol_subscribed(payload.symbol)
     except Exception:
         pass
@@ -307,7 +342,7 @@ async def create_bot(request: Request, payload: CreateBotRequest) -> dict:
     try:
         async with orch._get_bot_lock(bot.bot_id):
             await reconcile_bot_with_exchange(bot, orch.repo, adapter, product, run_startup_catchup=False)
-            latest = await orch.repo.get_bot(bot.bot_id)
+            latest = await orch.repo.get_bot(bot.bot_id, user_id=user.user_id)
             if latest is not None:
                 bot = latest
     except Exception as exc:
@@ -316,6 +351,7 @@ async def create_bot(request: Request, payload: CreateBotRequest) -> dict:
         await orch.repo.log_event(
             SystemEvent(
                 event_id=f"evt_{uuid4().hex[:10]}",
+                user_id=user.user_id,
                 severity="WARN",
                 category="BOT_CREATE_SYNC",
                 bot_id=bot.bot_id,
@@ -323,6 +359,7 @@ async def create_bot(request: Request, payload: CreateBotRequest) -> dict:
             )
         )
 
+    await orch.broadcast({"event": "bot_status_changed", "data": {"bot_id": bot.bot_id}}, user_id=user.user_id)
     return json_safe({"bot": bot})
 
 
@@ -333,10 +370,11 @@ async def get_bot_exchange_history(
     start_ts: str | None = None,
     end_ts: str | None = None,
     limit: int = 100,
+    user: UserAccount = Depends(require_current_user),
 ) -> dict:
     """Fetch live Order History & Fills directly from Delta Exchange for a coin and time window."""
     orch = request.app.state.orchestrator
-    bot = await orch.repo.get_bot(bot_id)
+    bot = await orch.repo.get_bot(bot_id, user_id=user.user_id)
     if bot is None:
         raise HTTPException(status_code=404, detail="Bot not found")
     start_us = parse_timestamp_us(start_ts)
@@ -353,7 +391,7 @@ async def get_bot_exchange_history(
                 "error": str(exc),
                 "symbol": bot.symbol,
                 "product_id": bot.product_id,
-                "trades": await orch.repo.list_trades(bot_id=bot_id, limit=limit),
+                "trades": await orch.repo.list_trades(bot_id=bot_id, limit=limit, user_id=bot.user_id),
                 "orders_history": [],
                 "summary": {
                     "buys_count": 0,
@@ -375,14 +413,15 @@ async def get_bot_detail(
     start_ts: str | None = None,
     end_ts: str | None = None,
     limit: int = 100,
+    user: UserAccount = Depends(require_current_user),
 ) -> dict:
     orch = request.app.state.orchestrator
-    bot = await orch.repo.get_bot(bot_id)
+    bot = await orch.repo.get_bot(bot_id, user_id=user.user_id)
     if bot is None:
         raise HTTPException(status_code=404, detail="Bot not found")
-    lots = await orch.repo.list_lots(bot_id, only_open=False)
+    lots = await orch.repo.list_lots(bot_id, only_open=False, user_id=bot.user_id)
     exec_points = await orch.repo.list_execution_points(bot_id, limit=200)
-    pnl_ledger = await orch.repo.list_pnl_entries(bot_id=bot_id, limit=200)
+    pnl_ledger = await orch.repo.list_pnl_entries(bot_id=bot_id, limit=200, user_id=bot.user_id)
     start_us = parse_timestamp_us(start_ts)
     end_us = parse_timestamp_us(end_ts)
 
@@ -402,7 +441,7 @@ async def get_bot_detail(
         },
     }
     try:
-        adapter = await orch.get_adapter(bot.environment)
+        adapter = await orch.get_adapter(bot.environment, user_id=bot.user_id)
         raw_orders_res, hist_res = await asyncio.gather(
             adapter.get_open_orders(product_id=bot.product_id),
             fetch_exchange_history_for_bot(
@@ -414,7 +453,7 @@ async def get_bot_detail(
         if isinstance(hist_res, dict):
             hist_payload = hist_res
         else:
-            hist_payload["trades"] = await orch.repo.list_trades(bot_id=bot_id, limit=limit)
+            hist_payload["trades"] = await orch.repo.list_trades(bot_id=bot_id, limit=limit, user_id=bot.user_id)
 
         prefix = bot_order_prefix(bot.bot_id)
         lot_exit_oids = {l.exit_order_id for l in lots if l.exit_order_id}
@@ -459,7 +498,7 @@ async def get_bot_detail(
                 }
             )
     except Exception:
-        hist_payload["trades"] = await orch.repo.list_trades(bot_id=bot_id, limit=limit)
+        hist_payload["trades"] = await orch.repo.list_trades(bot_id=bot_id, limit=limit, user_id=bot.user_id)
 
     return json_safe(
         {
@@ -478,15 +517,20 @@ async def get_bot_detail(
 
 
 @router.delete("/{bot_id}/exchange-orders/{order_id}")
-async def cancel_exchange_order(request: Request, bot_id: str, order_id: str) -> dict:
+async def cancel_exchange_order(
+    request: Request,
+    bot_id: str,
+    order_id: str,
+    user: UserAccount = Depends(require_current_user),
+) -> dict:
     """Cancel a specific open order on Delta Exchange (bot or manual blocking order) and reconcile."""
     orch = request.app.state.orchestrator
-    bot = await orch.repo.get_bot(bot_id)
+    bot = await orch.repo.get_bot(bot_id, user_id=user.user_id)
     if not bot:
         raise HTTPException(status_code=404, detail="Bot not found")
     product = orch.products.get(bot.symbol)
     async with orch._get_bot_lock(bot_id):
-        adapter = await orch.get_adapter(bot.environment)
+        adapter = await orch.get_adapter(bot.environment, user_id=bot.user_id)
         await adapter.cancel_order(order_id, bot.product_id)
         bot.active_buy_orders = [b for b in bot.active_buy_orders if b.exchange_order_id != order_id]
         bot.active_sell_orders = [s for s in bot.active_sell_orders if s.exchange_order_id != order_id]
@@ -498,8 +542,8 @@ async def cancel_exchange_order(request: Request, bot_id: str, order_id: str) ->
                 await reconcile_bot_with_exchange(bot, orch.repo, adapter, product, run_startup_catchup=False)
             except Exception:
                 pass
-    orch.invalidate_wallet_cache(bot.environment)
-    await orch.broadcast({"event": "bot_status_changed", "data": {"bot_id": bot_id}})
+    orch.invalidate_wallet_cache(bot.environment, user_id=bot.user_id)
+    await orch.broadcast({"event": "bot_status_changed", "data": {"bot_id": bot_id}}, user_id=bot.user_id)
     return json_safe({"cancelled_order_id": order_id, "bot": bot})
 
 
@@ -522,15 +566,19 @@ async def _cancel_active_bot_orders(adapter: Any, bot: BotDocument) -> None:
 
 
 @router.post("/{bot_id}/pause")
-async def pause_bot(request: Request, bot_id: str) -> dict:
+async def pause_bot(
+    request: Request,
+    bot_id: str,
+    user: UserAccount = Depends(require_current_user),
+) -> dict:
     orch = request.app.state.orchestrator
-    bot = await orch.repo.get_bot(bot_id)
+    bot = await orch.repo.get_bot(bot_id, user_id=user.user_id)
     if not bot:
         raise HTTPException(status_code=404, detail="Bot not found")
     if bot.status == BotStatus.CONTRACT_SIZE_HALTED:
         return json_safe({"bot": bot})
     async with orch._get_bot_lock(bot_id):
-        adapter = await orch.get_adapter(bot.environment)
+        adapter = await orch.get_adapter(bot.environment, user_id=bot.user_id)
         prefix = bot_order_prefix(bot.bot_id)
         buy_oids: list[str] = [b.exchange_order_id for b in bot.active_buy_orders if b.exchange_order_id]
         if bot.active_buy_exchange_oid:
@@ -552,20 +600,27 @@ async def pause_bot(request: Request, bot_id: str) -> dict:
         bot.status = BotStatus.PAUSED
         bot.updated_at = datetime.now(timezone.utc)
         await orch.repo.save_bot(bot)
-    await orch.broadcast({"event": "bot_status_changed", "data": {"bot_id": bot_id, "status": bot.status.value}})
+    await orch.broadcast(
+        {"event": "bot_status_changed", "data": {"bot_id": bot_id, "status": bot.status.value}},
+        user_id=bot.user_id,
+    )
     return json_safe({"bot": bot})
 
 
 @router.post("/{bot_id}/resume")
-async def resume_bot(request: Request, bot_id: str) -> dict:
+async def resume_bot(
+    request: Request,
+    bot_id: str,
+    user: UserAccount = Depends(require_current_user),
+) -> dict:
     orch = request.app.state.orchestrator
-    bot = await orch.repo.get_bot(bot_id)
+    bot = await orch.repo.get_bot(bot_id, user_id=user.user_id)
     if not bot:
         raise HTTPException(status_code=404, detail="Bot not found")
     async with orch._get_bot_lock(bot_id):
-        adapter = await orch.get_adapter(bot.environment)
+        adapter = await orch.get_adapter(bot.environment, user_id=bot.user_id)
         product = await _resolve_latest_product(orch, adapter, bot.symbol)
-        lots = await orch.repo.list_lots(bot_id, only_open=True)
+        lots = await orch.repo.list_lots(bot_id, only_open=True, user_id=bot.user_id)
         now = datetime.now(timezone.utc)
         await acknowledge_contract_size_change(bot, lots, orch.repo, product, now)
         bot.cooldown_until = None
@@ -573,46 +628,57 @@ async def resume_bot(request: Request, bot_id: str) -> dict:
         bot.updated_at = now
         await orch.repo.save_bot(bot)
         try:
-            ws_mgr = await orch._ensure_ws_started(bot.environment, extra_symbols={bot.symbol})
+            ws_mgr = await orch._ensure_ws_started(
+                bot.environment, extra_symbols={bot.symbol}, user_id=bot.user_id
+            )
             await ws_mgr.ensure_symbol_subscribed(bot.symbol)
         except Exception:
             pass
         if product is not None:
             try:
                 await reconcile_bot_with_exchange(bot, orch.repo, adapter, product, run_startup_catchup=False)
-                latest = await orch.repo.get_bot(bot_id)
+                latest = await orch.repo.get_bot(bot_id, user_id=bot.user_id)
                 if latest is not None:
                     bot = latest
             except Exception as exc:
                 await orch.repo.log_event(
                     SystemEvent(
                         event_id=f"evt_{uuid4().hex[:10]}",
+                        user_id=bot.user_id,
                         severity="WARN",
                         category="BOT_RESUME_SYNC",
                         bot_id=bot_id,
                         message=f"Resume reconcile warning: {exc}",
                     )
                 )
-    await orch.broadcast({"event": "bot_status_changed", "data": {"bot_id": bot_id, "status": bot.status.value}})
+    await orch.broadcast(
+        {"event": "bot_status_changed", "data": {"bot_id": bot_id, "status": bot.status.value}},
+        user_id=bot.user_id,
+    )
     return json_safe({"bot": bot})
 
 
 @router.post("/{bot_id}/add-margin")
-async def add_margin(request: Request, bot_id: str, payload: AddMarginRequest) -> dict:
+async def add_margin(
+    request: Request,
+    bot_id: str,
+    payload: AddMarginRequest,
+    user: UserAccount = Depends(require_current_user),
+) -> dict:
     orch = request.app.state.orchestrator
-    bot = await orch.repo.get_bot(bot_id)
+    bot = await orch.repo.get_bot(bot_id, user_id=user.user_id)
     if not bot:
         raise HTTPException(status_code=404, detail="Bot not found")
     amount = to_decimal(payload.amount_inr)
     if amount <= ZERO:
         raise HTTPException(status_code=400, detail="amount_inr must be positive")
     async with orch._get_bot_lock(bot_id):
-        adapter = await orch.get_adapter(bot.environment)
+        adapter = await orch.get_adapter(bot.environment, user_id=bot.user_id)
         await adapter.change_margin(bot.product_id, amount)
-        orch.invalidate_wallet_cache(bot.environment)
+        orch.invalidate_wallet_cache(bot.environment, user_id=bot.user_id)
         bot.margin_state_inr.extra_margin_added_inr += amount
         if bot.status == BotStatus.FUNDS_EXHAUSTED_HOLDING:
-            lots = await orch.repo.list_lots(bot_id, only_open=True)
+            lots = await orch.repo.list_lots(bot_id, only_open=True, user_id=bot.user_id)
             bot.status = BotStatus.HOLDING_ACTIVE if lots else BotStatus.ARMED_FLAT
             bot.margin_state_inr.funds_exhausted = False
         await orch.repo.save_bot(bot)
@@ -620,16 +686,21 @@ async def add_margin(request: Request, bot_id: str, payload: AddMarginRequest) -
 
 
 @router.post("/{bot_id}/adjust-params")
-async def adjust_params(request: Request, bot_id: str, payload: AdjustParamsRequest) -> dict:
+async def adjust_params(
+    request: Request,
+    bot_id: str,
+    payload: AdjustParamsRequest,
+    user: UserAccount = Depends(require_current_user),
+) -> dict:
     orch = request.app.state.orchestrator
-    bot = await orch.repo.get_bot(bot_id)
+    bot = await orch.repo.get_bot(bot_id, user_id=user.user_id)
     if not bot:
         raise HTTPException(status_code=404, detail="Bot not found")
     async with orch._get_bot_lock(bot_id):
-        adapter = await orch.get_adapter(bot.environment)
+        adapter = await orch.get_adapter(bot.environment, user_id=bot.user_id)
         product = await _resolve_latest_product(orch, adapter, bot.symbol)
         now = datetime.now(timezone.utc)
-        open_lots = await orch.repo.list_lots(bot_id, only_open=True)
+        open_lots = await orch.repo.list_lots(bot_id, only_open=True, user_id=bot.user_id)
         await acknowledge_contract_size_change(bot, open_lots, orch.repo, product, now)
         if bot.status == BotStatus.CONTRACT_SIZE_HALTED:
             bot.status = BotStatus.HOLDING_ACTIVE if open_lots else BotStatus.ARMED_FLAT
@@ -664,6 +735,7 @@ async def adjust_params(request: Request, bot_id: str, payload: AdjustParamsRequ
                 await orch.repo.log_event(
                     SystemEvent(
                         event_id=f"evt_{uuid4().hex[:10]}",
+                        user_id=bot.user_id,
                         severity="WARN",
                         category="LEVERAGE_SET",
                         bot_id=bot_id,
@@ -671,7 +743,7 @@ async def adjust_params(request: Request, bot_id: str, payload: AdjustParamsRequ
                     )
                 )
         if product is not None:
-            open_lots = await orch.repo.list_lots(bot_id, only_open=True)
+            open_lots = await orch.repo.list_lots(bot_id, only_open=True, user_id=bot.user_id)
             bot.next_buy_price_usd = compute_next_buy_price(bot, open_lots, product.tick_size)
             bot.next_sell_price_usd = compute_next_sell_price(bot, open_lots, product)
         bot.updated_at = datetime.now(timezone.utc)
@@ -682,19 +754,23 @@ async def adjust_params(request: Request, bot_id: str, payload: AdjustParamsRequ
             except Exception as exc:
                 bot.last_safeguard_reason = f"EXCHANGE_SYNC_PENDING: {exc}"
                 await orch.repo.save_bot(bot)
-    await orch.broadcast({"event": "bot_status_changed", "data": {"bot_id": bot_id}})
+    await orch.broadcast({"event": "bot_status_changed", "data": {"bot_id": bot_id}}, user_id=bot.user_id)
     return json_safe({"bot": bot})
 
 
 @router.post("/{bot_id}/refresh-orders")
-async def refresh_bot_orders(request: Request, bot_id: str) -> dict:
+async def refresh_bot_orders(
+    request: Request,
+    bot_id: str,
+    user: UserAccount = Depends(require_current_user),
+) -> dict:
     """
     Cancel every active bot order on Delta Exchange, forget old order/lot baseline so the bot opens
     like first creation around true live market price (snapping stale last-trade prints inside Bid/Ask),
     and immediately place a clean symmetric SxS sliding grid.
     """
     orch = request.app.state.orchestrator
-    bot = await orch.repo.get_bot(bot_id)
+    bot = await orch.repo.get_bot(bot_id, user_id=user.user_id)
     if not bot:
         raise HTTPException(status_code=404, detail="Bot not found")
     if bot.status == BotStatus.STOPPED:
@@ -702,14 +778,17 @@ async def refresh_bot_orders(request: Request, bot_id: str) -> dict:
 
     now = datetime.now(timezone.utc)
     async with orch._get_bot_lock(bot_id):
-        adapter = await orch.get_adapter(bot.environment)
+        adapter = await orch.get_adapter(bot.environment, user_id=bot.user_id)
         product = await _resolve_latest_product(orch, adapter, bot.symbol)
         if product is None:
             raise HTTPException(status_code=404, detail=f"Unknown symbol: {bot.symbol}")
 
-        pre_lots = await orch.repo.list_lots(bot_id, only_open=True)
+        pre_lots = await orch.repo.list_lots(bot_id, only_open=True, user_id=bot.user_id)
         if await ensure_bot_contract_size_safe(bot, pre_lots, orch.repo, adapter, product, now) or bot.status == BotStatus.CONTRACT_SIZE_HALTED:
-            await orch.broadcast({"event": "bot_status_changed", "data": {"bot_id": bot_id, "status": bot.status.value}})
+            await orch.broadcast(
+                {"event": "bot_status_changed", "data": {"bot_id": bot_id, "status": bot.status.value}},
+                user_id=bot.user_id,
+            )
             raise HTTPException(
                 status_code=409,
                 detail=bot.last_safeguard_reason or "Contract size changed on Delta — edit lot quantity and Restart first",
@@ -726,7 +805,7 @@ async def refresh_bot_orders(request: Request, bot_id: str) -> dict:
             await reconcile_bot_with_exchange(
                 bot, orch.repo, adapter, product, run_startup_catchup=False, place_orders=False
             )
-            latest_after_sync = await orch.repo.get_bot(bot_id)
+            latest_after_sync = await orch.repo.get_bot(bot_id, user_id=bot.user_id)
             if latest_after_sync is not None:
                 bot = latest_after_sync
         except Exception:
@@ -738,19 +817,19 @@ async def refresh_bot_orders(request: Request, bot_id: str) -> dict:
 
         # Forget prior bot-lot baseline so Refresh opens fresh symmetric Dip/Jump orders like first creation,
         # while Option B cost floors protect every new Buy executed from this point forward.
-        open_lots = await orch.repo.list_lots(bot_id, only_open=True)
+        open_lots = await orch.repo.list_lots(bot_id, only_open=True, user_id=bot.user_id)
         for lot in open_lots:
             if lot.remaining_contracts > 0 and not lot.is_adopted:
                 lot.is_adopted = True
                 lot.updated_at = now
                 await orch.repo.save_lot(lot)
 
-        orch.invalidate_wallet_cache(bot.environment)
+        orch.invalidate_wallet_cache(bot.environment, user_id=bot.user_id)
         quote_res, oo_res, pos_res, wallet_res = await asyncio.gather(
             fetch_live_ticker(adapter, bot.symbol),
             adapter.get_open_orders(product_id=bot.product_id),
             adapter.get_position(product_id=bot.product_id),
-            orch.get_cached_wallet_balance_inr(bot.environment, adapter, force=True),
+            orch.get_cached_wallet_balance_inr(bot.environment, adapter, force=True, user_id=bot.user_id),
             return_exceptions=True,
         )
 
@@ -800,7 +879,9 @@ async def refresh_bot_orders(request: Request, bot_id: str) -> dict:
 
         async def _fresh_wallet() -> Decimal:
             try:
-                av, _ = await orch.get_cached_wallet_balance_inr(bot.environment, adapter, force=True)
+                av, _ = await orch.get_cached_wallet_balance_inr(
+                    bot.environment, adapter, force=True, user_id=bot.user_id
+                )
                 bot.margin_state_inr.wallet_available_inr = av
                 return av
             except Exception:
@@ -830,10 +911,10 @@ async def refresh_bot_orders(request: Request, bot_id: str) -> dict:
         if grid_res.get("needs_reconcile") or grid_res.get("any_fill"):
             await orch.repo.save_bot(bot)
             await reconcile_bot_with_exchange(bot, orch.repo, adapter, product, run_startup_catchup=False)
-            latest_after_fill = await orch.repo.get_bot(bot_id)
+            latest_after_fill = await orch.repo.get_bot(bot_id, user_id=bot.user_id)
             if latest_after_fill is not None:
                 bot = latest_after_fill
-            open_lots = await orch.repo.list_lots(bot_id, only_open=True)
+            open_lots = await orch.repo.list_lots(bot_id, only_open=True, user_id=bot.user_id)
             exch_held = sum(l.remaining_contracts for l in open_lots if l.remaining_contracts > 0)
         else:
             bot.margin_state_inr.funds_exhausted = grid_res["funds_exhausted"]
@@ -856,6 +937,7 @@ async def refresh_bot_orders(request: Request, bot_id: str) -> dict:
         await orch.repo.add_execution_point(
             ExecutionPoint(
                 event_id=f"exec_{uuid4().hex[:10]}",
+                user_id=bot.user_id,
                 bot_id=bot.bot_id,
                 action="REFRESH_RESET_GRID",
                 contracts_delta=0,
@@ -871,6 +953,7 @@ async def refresh_bot_orders(request: Request, bot_id: str) -> dict:
         await orch.repo.log_event(
             SystemEvent(
                 event_id=f"evt_{uuid4().hex[:10]}",
+                user_id=bot.user_id,
                 severity="INFO",
                 category="BOT_REFRESH_GRID",
                 bot_id=bot_id,
@@ -881,8 +964,8 @@ async def refresh_bot_orders(request: Request, bot_id: str) -> dict:
             )
         )
 
-    orch.invalidate_wallet_cache(bot.environment)
-    await orch.broadcast({"event": "bot_status_changed", "data": {"bot_id": bot_id}})
+    orch.invalidate_wallet_cache(bot.environment, user_id=bot.user_id)
+    await orch.broadcast({"event": "bot_status_changed", "data": {"bot_id": bot_id}}, user_id=bot.user_id)
     return json_safe(
         {
             "bot": bot,
@@ -894,18 +977,20 @@ async def refresh_bot_orders(request: Request, bot_id: str) -> dict:
     )
 
 
-async def _stop_bot_impl(request: Request, bot_id: str, payload: CancelBotRequest) -> dict:
+async def _stop_bot_impl(
+    request: Request, bot_id: str, payload: CancelBotRequest, user: UserAccount
+) -> dict:
     orch = request.app.state.orchestrator
-    bot = await orch.repo.get_bot(bot_id)
+    bot = await orch.repo.get_bot(bot_id, user_id=user.user_id)
     if not bot:
         raise HTTPException(status_code=404, detail="Bot not found")
     product = orch.products.get(bot.symbol)
     async with orch._get_bot_lock(bot_id):
-        adapter = await orch.get_adapter(bot.environment)
+        adapter = await orch.get_adapter(bot.environment, user_id=bot.user_id)
         await _cancel_active_bot_orders(adapter, bot)
 
         if payload.close_positions_at_market and product is not None:
-            open_lots = await orch.repo.list_lots(bot_id, only_open=True)
+            open_lots = await orch.repo.list_lots(bot_id, only_open=True, user_id=bot.user_id)
             quote = orch.quotes.get(bot.symbol) or await adapter.get_ticker(bot.symbol)
             pos = await adapter.get_position(bot.product_id)
             exch_qty = max(0, int(Decimal(str(pos.get("size", 0))))) if pos else sum(
@@ -948,34 +1033,53 @@ async def _stop_bot_impl(request: Request, bot_id: str, payload: CancelBotReques
         bot.status = BotStatus.STOPPED
         bot.updated_at = datetime.now(timezone.utc)
         await orch.repo.save_bot(bot)
-    orch.invalidate_wallet_cache(bot.environment)
-    await orch.broadcast({"event": "bot_status_changed", "data": {"bot_id": bot_id, "status": "STOPPED"}})
+    orch.invalidate_wallet_cache(bot.environment, user_id=bot.user_id)
+    await orch.broadcast(
+        {"event": "bot_status_changed", "data": {"bot_id": bot_id, "status": "STOPPED"}},
+        user_id=bot.user_id,
+    )
     return json_safe({"bot": bot})
 
 
 @router.post("/{bot_id}/cancel")
-async def cancel_bot(request: Request, bot_id: str, payload: CancelBotRequest | None = None) -> dict:
-    return await _stop_bot_impl(request, bot_id, payload or CancelBotRequest())
+async def cancel_bot(
+    request: Request,
+    bot_id: str,
+    payload: CancelBotRequest | None = None,
+    user: UserAccount = Depends(require_current_user),
+) -> dict:
+    return await _stop_bot_impl(request, bot_id, payload or CancelBotRequest(), user)
 
 
 @router.post("/{bot_id}/stop")
-async def stop_bot(request: Request, bot_id: str, payload: CancelBotRequest | None = None) -> dict:
-    return await _stop_bot_impl(request, bot_id, payload or CancelBotRequest())
+async def stop_bot(
+    request: Request,
+    bot_id: str,
+    payload: CancelBotRequest | None = None,
+    user: UserAccount = Depends(require_current_user),
+) -> dict:
+    return await _stop_bot_impl(request, bot_id, payload or CancelBotRequest(), user)
 
 
 @router.delete("/{bot_id}")
-async def delete_bot(request: Request, bot_id: str, purge_history: bool = False) -> dict:
+async def delete_bot(
+    request: Request,
+    bot_id: str,
+    purge_history: bool = False,
+    user: UserAccount = Depends(require_current_user),
+) -> dict:
     """Safely cancel any open bot orders and delete the bot configuration/state from storage."""
     orch = request.app.state.orchestrator
-    bot = await orch.repo.get_bot(bot_id)
+    bot = await orch.repo.get_bot(bot_id, user_id=user.user_id)
     if not bot:
         raise HTTPException(status_code=404, detail="Bot not found")
 
+    owner_id = bot.user_id
     async with orch._get_bot_lock(bot_id):
         try:
-            adapter = await orch.get_adapter(bot.environment)
+            adapter = await orch.get_adapter(bot.environment, user_id=owner_id)
             await _cancel_active_bot_orders(adapter, bot)
-            open_lots = await orch.repo.list_lots(bot_id, only_open=True)
+            open_lots = await orch.repo.list_lots(bot_id, only_open=True, user_id=owner_id)
             for lot in open_lots:
                 if lot.exit_order_id:
                     try:
@@ -987,6 +1091,9 @@ async def delete_bot(request: Request, bot_id: str, purge_history: bool = False)
         deleted = await orch.repo.delete_bot(bot_id, purge_history=purge_history)
 
     orch.bot_locks.pop(bot_id, None)
-    orch.invalidate_wallet_cache(bot.environment)
-    await orch.broadcast({"event": "bot_status_changed", "data": {"bot_id": bot_id, "deleted": deleted}})
+    orch.invalidate_wallet_cache(bot.environment, user_id=owner_id)
+    await orch.broadcast(
+        {"event": "bot_status_changed", "data": {"bot_id": bot_id, "deleted": deleted}},
+        user_id=owner_id,
+    )
     return json_safe({"deleted": deleted, "bot_id": bot_id})

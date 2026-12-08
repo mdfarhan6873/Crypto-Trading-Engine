@@ -308,3 +308,38 @@ export interface AccountOverview {
   realized_24h_trades_count?: number;
   overall_realized_pnl_inr?: string;
 }
+
+export interface AuthUser {
+  user_id: string;
+  email: string;
+  display_name: string;
+  role: "admin" | "user";
+  disabled?: boolean;
+  created_at?: string;
+}
+
+export interface AuthSessionResponse {
+  status: string;
+  token: string;
+  user: AuthUser;
+  has_credentials: boolean;
+}
+
+export interface AuthMeResponse {
+  user: AuthUser;
+  has_credentials: boolean;
+  invite_configured: boolean;
+  bots_count: number;
+}
+
+export interface AdminInviteInfo {
+  configured: boolean;
+  invite_code: string;
+  masked: string;
+  source: string;
+}
+
+export interface AdminUserSummary extends AuthUser {
+  has_credentials: boolean;
+  bots_count: number;
+}

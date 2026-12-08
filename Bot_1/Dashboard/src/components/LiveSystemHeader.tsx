@@ -6,20 +6,30 @@ import {
   BarChart3,
   CheckCircle2,
   Coins,
+  Copy,
   Download,
   KeyRound,
-  Lock,
+  LogOut,
   Pause,
   Play,
   RefreshCw,
   ShieldCheck,
+  Ticket,
+  Users,
   X,
 } from "lucide-react";
 import { downloadTradesCsv, engineApi } from "@/lib/api";
 import { formatInr, formatUsdSmart } from "@/lib/envMeta";
-import type { AccountOverview, BotDocument, PnlLedgerItem, TradeFillItem } from "@/lib/types";
+import type {
+  AccountOverview,
+  AdminUserSummary,
+  AuthUser,
+  BotDocument,
+  PnlLedgerItem,
+  TradeFillItem,
+} from "@/lib/types";
 
-type HeaderDrawer = "none" | "api" | "holdings" | "ledger" | "diagnostics";
+type HeaderDrawer = "none" | "api" | "holdings" | "ledger" | "diagnostics" | "admin";
 
 interface Props {
   health: Record<string, unknown> | null;
@@ -29,12 +39,14 @@ interface Props {
   loading: boolean;
   showHoldings: boolean;
   authRequired?: boolean;
+  currentUser?: AuthUser | null;
   onToggleHoldings: () => void;
   onRefresh: () => void;
   onPauseAll: () => void;
   onResumeAll: () => void;
   onAttachCoin: (symbol: string) => void;
   onLockEngine?: () => void;
+  onLogout?: () => void;
 }
 
 export function LiveSystemHeader({
@@ -45,13 +57,16 @@ export function LiveSystemHeader({
   loading,
   showHoldings,
   authRequired = false,
+  currentUser = null,
   onToggleHoldings,
   onRefresh,
   onPauseAll,
   onResumeAll,
   onAttachCoin,
   onLockEngine,
+  onLogout,
 }: Props) {
+  const isAdmin = currentUser?.role === "admin";
   const [activeDrawer, setActiveDrawer] = useState<HeaderDrawer>("none");
 
   // Live API key drawer state
@@ -74,6 +89,16 @@ export function LiveSystemHeader({
   const [diagTab, setDiagTab] = useState<"all" | "redis" | "delta" | "quotes" | "bots" | "audit" | "events">("all");
   const [diagData, setDiagData] = useState<Record<string, unknown> | null>(null);
   const [auditLogs, setAuditLogs] = useState<Record<string, unknown>[]>([]);
+
+  // Admin invite & users drawer state
+  const [adminLoading, setAdminLoading] = useState(false);
+  const [adminInviteCode, setAdminInviteCode] = useState("");
+  const [inviteInput, setInviteInput] = useState("");
+  const [inviteSource, setInviteSource] = useState("");
+  const [adminUsers, setAdminUsers] = useState<AdminUserSummary[]>([]);
+  const [adminMsg, setAdminMsg] = useState<string | null>(null);
+  const [adminErr, setAdminErr] = useState<string | null>(null);
+  const [copiedInvite, setCopiedInvite] = useState(false);
 
   // Keep parent showHoldings prop synced if user clicks Attach from parent
   useEffect(() => {
@@ -114,7 +139,10 @@ export function LiveSystemHeader({
     setDiagLoading(true);
     setDiagErr(null);
     try {
-      const [d, a] = await Promise.all([engineApi.getDiagnostics(), engineApi.getAuditLogs()]);
+      const [d, a] = await Promise.all([
+        engineApi.getDiagnostics(),
+        isAdmin ? engineApi.getAuditLogs().catch(() => ({ items: [] })) : Promise.resolve({ items: [] }),
+      ]);
       setDiagData(d);
       setAuditLogs(a.items || []);
     } catch (err) {
@@ -122,15 +150,34 @@ export function LiveSystemHeader({
     } finally {
       setDiagLoading(false);
     }
-  }, []);
+  }, [isAdmin]);
+
+  const loadAdminPanel = useCallback(async () => {
+    if (!isAdmin) return;
+    setAdminLoading(true);
+    setAdminErr(null);
+    try {
+      const [inv, uRes] = await Promise.all([engineApi.getAdminInviteCode(), engineApi.getAdminUsers()]);
+      setAdminInviteCode(inv.invite_code || "");
+      setInviteInput(inv.invite_code || "");
+      setInviteSource(inv.source || "unset");
+      setAdminUsers(uRes.users || []);
+    } catch (err) {
+      setAdminErr(err instanceof Error ? err.message : "Failed to load admin settings");
+    } finally {
+      setAdminLoading(false);
+    }
+  }, [isAdmin]);
 
   useEffect(() => {
     if (activeDrawer === "ledger") {
       loadLedger();
     } else if (activeDrawer === "diagnostics") {
       loadDiagnostics();
+    } else if (activeDrawer === "admin") {
+      loadAdminPanel();
     }
-  }, [activeDrawer, loadLedger, loadDiagnostics]);
+  }, [activeDrawer, loadLedger, loadDiagnostics, loadAdminPanel]);
 
   const isLoadingHealth = health === null;
   const isOffline = health?.status === "offline";
@@ -170,13 +217,16 @@ export function LiveSystemHeader({
     setApiMsg(null);
     setApiErr(null);
     try {
+      const test = await engineApi.testConnection({
+        api_key: apiKey.trim(),
+        api_secret: apiSecret.trim(),
+      });
       await engineApi.updateCredentials({
         environment: "INDIA_MAINNET",
         api_key: apiKey.trim(),
         api_secret: apiSecret.trim(),
         set_active: true,
       });
-      const test = await engineApi.testConnection();
       setApiKey("");
       setApiSecret("");
       setApiMsg(`Live Delta Key verified! Free INR: ₹${String(test.available_inr || "0")}`);
@@ -185,6 +235,52 @@ export function LiveSystemHeader({
       setApiErr(err instanceof Error ? err.message : "Failed to verify Delta Live API Key");
     } finally {
       setApiBusy(false);
+    }
+  };
+
+  const handleSaveInviteCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = inviteInput.trim();
+    if (cleaned.length < 4 || cleaned.includes(" ")) {
+      setAdminErr("Invite code must be 4-64 characters with no spaces.");
+      return;
+    }
+    setAdminLoading(true);
+    setAdminErr(null);
+    setAdminMsg(null);
+    try {
+      const res = await engineApi.setAdminInviteCode(cleaned);
+      setAdminInviteCode(res.invite_code);
+      setInviteInput(res.invite_code);
+      setInviteSource(res.source);
+      setAdminMsg(`Invite code updated cleanly (${res.invite_code}). Share this with new users.`);
+      onRefresh();
+    } catch (err) {
+      setAdminErr(err instanceof Error ? err.message : "Failed to update invite code");
+    } finally {
+      setAdminLoading(false);
+    }
+  };
+
+  const handleToggleUserStatus = async (u: AdminUserSummary) => {
+    setAdminErr(null);
+    setAdminMsg(null);
+    try {
+      await engineApi.setAdminUserStatus(u.user_id, !u.disabled);
+      await loadAdminPanel();
+    } catch (err) {
+      setAdminErr(err instanceof Error ? err.message : "Failed to update user status");
+    }
+  };
+
+  const handleCopyInvite = async () => {
+    if (!adminInviteCode) return;
+    try {
+      await navigator.clipboard.writeText(adminInviteCode);
+      setCopiedInvite(true);
+      setTimeout(() => setCopiedInvite(false), 1800);
+    } catch {
+      setAdminMsg(`Invite code: ${adminInviteCode}`);
     }
   };
 
@@ -344,13 +440,38 @@ export function LiveSystemHeader({
           >
             <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} /> Sync
           </button>
-          {authRequired && onLockEngine && (
+          {isAdmin && (
             <button
-              onClick={onLockEngine}
-              title="Lock Dashboard Session"
+              onClick={() => toggleDrawer("admin")}
+              className={`flex items-center gap-1 rounded border px-2.5 py-1 font-medium transition-colors ${
+                activeDrawer === "admin"
+                  ? "border-blue-400 bg-blue-600 text-white"
+                  : "border-slate-700 bg-slate-800 text-purple-300 hover:bg-slate-700"
+              }`}
+            >
+              <Users className="h-3 w-3" /> Invite &amp; Users
+            </button>
+          )}
+          {currentUser && (
+            <span
+              title={`${currentUser.email} (${currentUser.role})`}
+              className="hidden items-center gap-1.5 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-200 sm:inline-flex"
+            >
+              <span>{currentUser.display_name}</span>
+              {isAdmin && (
+                <span className="rounded bg-amber-500/20 px-1 py-0.2 text-[9px] font-bold text-amber-300">
+                  ADMIN
+                </span>
+              )}
+            </span>
+          )}
+          {(authRequired || currentUser) && (onLogout || onLockEngine) && (
+            <button
+              onClick={onLogout || onLockEngine}
+              title="Sign Out of Dashboard"
               className="flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 font-medium text-amber-200 hover:bg-amber-500/25"
             >
-              <Lock className="h-3 w-3" /> Lock
+              <LogOut className="h-3 w-3" /> Sign Out
             </button>
           )}
         </div>
@@ -714,7 +835,7 @@ export function LiveSystemHeader({
                   ["delta", "Delta WS/REST"],
                   ["quotes", "Quotes"],
                   ["bots", "Bots"],
-                  ["audit", `Audit (${auditLogs.length})`],
+                  ...(isAdmin ? ([["audit", `Audit (${auditLogs.length})`]] as const) : []),
                   ["events", "Events"],
                 ] as const
               ).map(([key, label]) => (
@@ -753,6 +874,123 @@ export function LiveSystemHeader({
           <pre className="max-h-72 overflow-auto rounded border border-slate-200 bg-white p-3 font-mono-num text-[11px] text-slate-800">
             {diagLoading && !diagData ? "Fetching live diagnostics..." : JSON.stringify(diagPayload ?? {}, null, 2)}
           </pre>
+        </div>
+      )}
+
+      {/* Inline Drawer 5 (Admin Only): Registration Invite Code & Registered Accounts */}
+      {activeDrawer === "admin" && isAdmin && (
+        <div className="mx-3.5 mb-3.5 rounded-lg border border-purple-200 bg-purple-50/40 p-3 text-xs sm:mx-4">
+          <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 font-semibold text-slate-900">
+              <Ticket className="h-4 w-4 text-purple-600" />
+              <span>Admin Access Control — Invite Code &amp; Registered Accounts ({adminUsers.length})</span>
+            </div>
+            <button onClick={() => setActiveDrawer("none")} className="text-slate-500 hover:text-slate-800">
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <form onSubmit={handleSaveInviteCode} className="mb-3 grid grid-cols-1 gap-2 sm:grid-cols-12">
+            <div className="sm:col-span-5">
+              <label className="mb-1 block text-[10px] font-semibold uppercase text-slate-600">
+                Active Invite Code ({inviteSource || "unset"})
+              </label>
+              <input
+                type="text"
+                value={inviteInput}
+                onChange={(e) => setInviteInput(e.target.value)}
+                placeholder="Set invite code (4-64 chars, no spaces)"
+                className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono-num text-xs text-slate-900"
+              />
+            </div>
+            <div className="flex items-end gap-2 sm:col-span-7">
+              <button
+                type="submit"
+                disabled={adminLoading}
+                className="rounded-md border border-slate-900 bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+              >
+                {adminLoading ? "Saving..." : "Save Invite Code"}
+              </button>
+              {adminInviteCode && (
+                <button
+                  type="button"
+                  onClick={handleCopyInvite}
+                  className="flex items-center gap-1 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  <Copy className="h-3.5 w-3.5" /> {copiedInvite ? "Copied!" : "Copy Code"}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={loadAdminPanel}
+                className="flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-600 hover:bg-slate-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${adminLoading ? "animate-spin" : ""}`} /> Refresh
+              </button>
+            </div>
+          </form>
+
+          {adminMsg && (
+            <div className="mb-2 flex items-center gap-1 text-[11px] font-medium text-emerald-700">
+              <CheckCircle2 className="h-3.5 w-3.5" /> {adminMsg}
+            </div>
+          )}
+          {adminErr && <div className="mb-2 text-[11px] font-medium text-red-700">{adminErr}</div>}
+
+          <div className="overflow-auto rounded-md border border-slate-200 bg-white">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 bg-slate-50 text-[10px] font-semibold uppercase text-slate-500">
+                <tr>
+                  <th className="px-2.5 py-1.5">User</th>
+                  <th className="px-2.5 py-1.5">Email</th>
+                  <th className="px-2.5 py-1.5">Role</th>
+                  <th className="px-2.5 py-1.5">Delta API</th>
+                  <th className="px-2.5 py-1.5">Bots</th>
+                  <th className="px-2.5 py-1.5">Status</th>
+                  <th className="px-2.5 py-1.5 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-[11px]">
+                {adminUsers.map((u) => (
+                  <tr key={u.user_id}>
+                    <td className="px-2.5 py-1.5 font-semibold text-slate-900">{u.display_name}</td>
+                    <td className="px-2.5 py-1.5 font-mono-num text-slate-600">{u.email}</td>
+                    <td className="px-2.5 py-1.5 uppercase">{u.role}</td>
+                    <td className="px-2.5 py-1.5">
+                      {u.has_credentials ? (
+                        <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700">
+                          Connected
+                        </span>
+                      ) : (
+                        <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700">
+                          Pending Keys
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-2.5 py-1.5 font-mono-num">{u.bots_count}</td>
+                    <td className="px-2.5 py-1.5">
+                      {u.disabled ? (
+                        <span className="font-semibold text-red-600">Disabled</span>
+                      ) : (
+                        <span className="font-semibold text-emerald-700">Active</span>
+                      )}
+                    </td>
+                    <td className="px-2.5 py-1.5 text-right">
+                      {u.role !== "admin" && (
+                        <button
+                          type="button"
+                          onClick={() => handleToggleUserStatus(u)}
+                          className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[10px] font-semibold text-slate-700 hover:bg-slate-50"
+                        >
+                          {u.disabled ? "Enable" : "Disable"}
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
     </header>
