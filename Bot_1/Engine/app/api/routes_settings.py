@@ -126,26 +126,25 @@ async def test_exchange_connection(
     target_env = (payload.environment if payload and payload.environment else None) or environment or orch.active_env
 
     temp_adapter: DeltaRestAdapter | None = None
-    if payload and payload.api_key.strip() and payload.api_secret.strip():
-        ep = settings.endpoints_for(target_env)
-        temp_adapter = DeltaRestAdapter(
-            environment=target_env,
-            rest_url=ep["rest_url"],
-            cdn_url=ep["cdn_url"],
-            api_key=payload.api_key.strip(),
-            api_secret=payload.api_secret.strip(),
-            audit_buffer=orch.audit_buffer,
-        )
-        adapter = temp_adapter
-    else:
-        adapter = await orch.get_adapter(target_env, user_id=user.user_id)
-        if isinstance(adapter, DeltaRestAdapter) and not (adapter.api_key and adapter.api_secret):
-            raise HTTPException(
-                status_code=400,
-                detail="No Delta Exchange API credentials configured for this account yet.",
-            )
-
     try:
+        if payload and payload.api_key.strip() and payload.api_secret.strip():
+            ep = settings.endpoints_for(target_env)
+            temp_adapter = DeltaRestAdapter(
+                rest_url=ep["rest_url"],
+                cdn_url=ep["cdn_url"],
+                api_key=payload.api_key.strip(),
+                api_secret=payload.api_secret.strip(),
+                audit_buffer=orch.audit_buffer,
+            )
+            adapter = temp_adapter
+        else:
+            adapter = await orch.get_adapter(target_env, user_id=user.user_id)
+            if isinstance(adapter, DeltaRestAdapter) and not (adapter.api_key and adapter.api_secret):
+                raise HTTPException(
+                    status_code=400,
+                    detail="No Delta Exchange API credentials configured for this account yet.",
+                )
+
         profile = await adapter.get_profile()
         avail_inr, total_inr = await adapter.get_wallet_balance_inr()
         return json_safe(
@@ -157,6 +156,8 @@ async def test_exchange_connection(
                 "total_inr": total_inr,
             }
         )
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Connection test failed for {target_env.value}: {exc}") from exc
     finally:

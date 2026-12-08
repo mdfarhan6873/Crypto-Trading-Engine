@@ -2265,6 +2265,23 @@ def test_multi_user_complete_isolation_wallets_bots_orders_fills_and_csv(tmp_pat
         bob_hdr = {"Authorization": f"Bearer {bob_reg['token']}"}
 
         # Each user saves their own Delta Exchange API credentials without touching Admin .env
+        async def fake_profile(self):
+            return {"id": 1001, "email": "alice@bot1.local"}
+
+        async def fake_wallet(self):
+            return Decimal("150000"), Decimal("150000")
+
+        monkeypatch.setattr("app.adapters.delta_rest.DeltaRestAdapter.get_profile", fake_profile)
+        monkeypatch.setattr("app.adapters.delta_rest.DeltaRestAdapter.get_wallet_balance_inr", fake_wallet)
+
+        test_conn_res = client.post(
+            "/api/v1/settings/test-connection?environment=INDIA_MAINNET",
+            headers=alice_hdr,
+            json={"environment": "INDIA_MAINNET", "api_key": "alice_delta_key", "api_secret": "alice_delta_sec"},
+        )
+        assert test_conn_res.status_code == 200
+        assert test_conn_res.json()["connected"] is True
+
         c_a = client.put(
             "/api/v1/settings/credentials",
             headers=alice_hdr,
