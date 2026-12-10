@@ -2548,3 +2548,346 @@ async def test_legacy_single_tenant_redis_migrates_idempotently_to_admin(tmp_pat
     api_key, api_secret, _ = await orch._resolve_live_credentials(DEFAULT_ADMIN_USER_ID)
     assert api_key == "legacy_env_key" and api_secret == "legacy_env_sec"
 
+
+@pytest.mark.asyncio
+async def test_no_taker_buy_or_sell_loop_and_maker_fill_never_replaces_same_price():
+    """
+    Production regression suite for all three observed live loops:
+    1) XAUTUSD Taker Sell loop (`KeyError: 'needs_reconcile'` when real Delta POST /v2/orders returns state='closed' with no immediate_fill).
+    2) XAUTUSD / MONUSD Taker Buy loop (crossing buy fills immediately, reconciler drops fill missing client_order_id).
+    3) MONUSD Maker->Taker same-price bug (resting Maker fills before WS arrives, next tick must reconcile first instead of re-placing at same price).
+    4) Idle ticks with open S1..S5 & B1..B5 must NOT spam get_open_orders / sync_sliding_grid_with_exchange.
+    """
+    from app.core.grid_sync import clear_crossing_guard
+
+    class RealDeltaLikeAdapter(FakeDeltaExchangeAdapter):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.buy_submits = 0
+            self.sell_submits = 0
+            self.open_order_polls = 0
+
+        async def get_open_orders(self, product_id=None):
+            self.open_order_polls += 1
+            return await super().get_open_orders(product_id=product_id)
+
+        async def place_order(self, product_id, size, side, limit_price, client_order_id, post_only=False, reduce_only=False, order_type="limit_order"):
+            if side == "buy":
+                self.buy_submits += 1
+            else:
+                self.sell_submits += 1
+            raw = await super().place_order(
+                product_id, size, side, limit_price, client_order_id, post_only=post_only, reduce_only=reduce_only, order_type=order_type
+            )
+            imm = raw.pop("immediate_fill", None)
+            if imm is not None:
+                raw["state"] = "closed"
+                raw["unfilled_size"] = 0
+                raw["average_fill_price"] = imm["price"]
+                # Match real Delta /v2/fills: strip client_order_id
+                for f in self.fills:
+                    if f.get("fill_id") == imm.get("fill_id"):
+                        f.pop("client_order_id", None)
+                        f["id"] = f["fill_id"]
+            else:
+                raw["unfilled_size"] = size
+            return raw
+
+    # --- 1. XAUTUSD Taker BUY crash -> exactly 1 buy, C moves immediately, zero loop across 10 ticks ---
+    redis = RedisManager(url="")
+    repo = TradingRepository(redis=redis)
+    orch = BotOrchestrator(redis=redis, repo=repo)
+    orch.has_leader_lock = True
+
+    adapter = RealDeltaLikeAdapter(initial_wallet_inr=Decimal("536000"))
+    xaut = ProductSpec(product_id=99002, symbol="XAUTUSD", tick_size=Decimal("0.01"), contract_value=Decimal("0.001"))
+    adapter.products[99002] = xaut
+    orch.products["XAUTUSD"] = xaut
+    orch.rest_adapters[EnvironmentProfile.INDIA_MAINNET] = adapter
+
+    bot_x = BotDocument(
+        bot_id="bot_xaut_buy_sell_loop",
+        name="XAUT Loop Guard Test",
+        environment=EnvironmentProfile.INDIA_MAINNET,
+        symbol="XAUTUSD",
+        product_id=99002,
+        contract_value=Decimal("0.001"),
+        status=BotStatus.ARMED_FLAT,
+        initial_start_ltp_usd=Decimal("3780.97"),
+        center_point_usd=Decimal("3780.97"),
+        strategy_config=StrategyConfig(
+            strategy_mode="RECORDED_POINT_GRID",
+            exit_mode="FIXED_LIMIT_BOOK",
+            buy_dip_pct=Decimal("0.001"),
+            sell_profit_pct=Decimal("0.001"),
+            tp_mode="STRICT_GROSS_PCT",
+            order_size_mode="CONTRACTS",
+            order_size_value=Decimal("1"),
+            leverage=1,
+            grid_window_size=5,
+        ),
+    )
+    clear_crossing_guard(bot_x.bot_id)
+    await repo.save_bot(bot_x)
+
+    q_crash = MarketQuote(symbol="XAUTUSD", ltp=Decimal("3773.10"), mark_price=Decimal("3773.10"), best_bid=Decimal("3773.05"), best_ask=Decimal("3773.10"))
+    adapter.quotes["XAUTUSD"] = q_crash
+    for _ in range(10):
+        await orch.handle_market_quote(q_crash)
+
+    bx = await repo.get_bot(bot_x.bot_id)
+    assert bx is not None
+    assert bx.stats_inr.total_buys_executed == 1
+    assert bx.center_point_usd == Decimal("3773.10")
+    assert adapter.positions[99002]["size"] == 1
+    assert bx.next_buy_price_usd == Decimal("3769.32")
+
+    # Idle ticks while resting 1S & 5B are open and price sits inside (B1, S1) must make ZERO get_open_orders calls!
+    polls_before_idle = adapter.open_order_polls
+    q_idle = MarketQuote(symbol="XAUTUSD", ltp=Decimal("3774.00"), mark_price=Decimal("3774.00"), best_bid=Decimal("3773.95"), best_ask=Decimal("3774.05"))
+    adapter.quotes["XAUTUSD"] = q_idle
+    for _ in range(5):
+        await orch.handle_market_quote(q_idle)
+    assert adapter.open_order_polls == polls_before_idle
+
+    # --- 2. XAUTUSD Taker SELL jump -> no KeyError, exactly 1 sell, C moves immediately, zero loop across 10 ticks ---
+    # Seed 10 held contracts @ $3,760 so S1 sits cleanly at $3,765.77 (+0.1% above C=$3,762.00) and multiple sells COULD happen if it looped
+    bx = await repo.get_bot(bot_x.bot_id)
+    assert bx is not None
+    adapter.positions[99002]["size"] = 10
+    adapter.positions[99002]["entry_price"] = Decimal("3760.00")
+    await reconcile_bot_with_exchange(bx, repo, adapter, xaut, run_startup_catchup=False, place_orders=False)
+    bx = await repo.get_bot(bot_x.bot_id)
+    assert bx is not None
+    bx.center_point_usd = Decimal("3762.00")
+    bx.active_sell_orders = []
+    await repo.save_bot(bx)
+    clear_crossing_guard(bot_x.bot_id)
+
+    q_jump = MarketQuote(symbol="XAUTUSD", ltp=Decimal("3766.50"), mark_price=Decimal("3766.50"), best_bid=Decimal("3766.50"), best_ask=Decimal("3766.55"))
+    adapter.quotes["XAUTUSD"] = q_jump
+    for _ in range(10):
+        await orch.handle_market_quote(q_jump)
+
+    bx_sold = await repo.get_bot(bot_x.bot_id)
+    assert bx_sold is not None
+    assert bx_sold.stats_inr.total_sells_completed == 1
+    assert bx_sold.center_point_usd == Decimal("3766.50")
+    assert adapter.positions[99002]["size"] == 9  # Exactly 1 sold, NOT 10!
+
+    # --- 3. MONUSD Maker fill -> next tick (without WS!) reconciles FIRST & moves C, NEVER re-places Taker @ 0.00735 ---
+    mon = ProductSpec(product_id=99003, symbol="MONUSD", tick_size=Decimal("0.00001"), contract_value=Decimal("100"))
+    adapter.products[99003] = mon
+    orch.products["MONUSD"] = mon
+    bot_m = BotDocument(
+        bot_id="bot_mon_maker_no_dup",
+        name="MON Live Grid Bot",
+        environment=EnvironmentProfile.INDIA_MAINNET,
+        symbol="MONUSD",
+        product_id=99003,
+        contract_value=Decimal("100"),
+        status=BotStatus.ARMED_FLAT,
+        initial_start_ltp_usd=Decimal("0.00740"),
+        center_point_usd=Decimal("0.00740"),
+        strategy_config=StrategyConfig(
+            strategy_mode="RECORDED_POINT_GRID",
+            exit_mode="FIXED_LIMIT_BOOK",
+            buy_dip_pct=Decimal("0.006"),
+            sell_profit_pct=Decimal("0.006"),
+            tp_mode="STRICT_GROSS_PCT",
+            order_size_mode="CONTRACTS",
+            order_size_value=Decimal("2"),
+            leverage=1,
+            grid_window_size=5,
+        ),
+    )
+    clear_crossing_guard(bot_m.bot_id)
+    await repo.save_bot(bot_m)
+
+    q_mon_hi = MarketQuote(symbol="MONUSD", ltp=Decimal("0.00740"), mark_price=Decimal("0.00740"), best_bid=Decimal("0.00739"), best_ask=Decimal("0.00740"))
+    adapter.quotes["MONUSD"] = q_mon_hi
+    await orch.handle_market_quote(q_mon_hi)
+    bm = await repo.get_bot(bot_m.bot_id)
+    assert bm is not None and len(bm.active_buy_orders) == 5
+    b1_px = bm.active_buy_orders[0].target_price_usd  # 0.00735
+
+    # Resting Maker B1 fills on Delta WITHOUT WS user_trades notifying orchestrator!
+    q_mon_hit = MarketQuote(symbol="MONUSD", ltp=b1_px, mark_price=b1_px, best_bid=b1_px - Decimal("0.00001"), best_ask=b1_px)
+    matched_maker = adapter.update_market_quote(q_mon_hit)
+    assert len(matched_maker) == 1
+    # Strip client_order_id from fill just like real Delta /v2/fills
+    for f in adapter.fills:
+        if f.get("fill_id") == matched_maker[0]["fill_id"]:
+            f.pop("client_order_id", None)
+            f["id"] = f["fill_id"]
+
+    buys_before_tick = adapter.buy_submits
+    # Next market tick arrives at the exact same price b1_px -> MUST reconcile first & shift C, NOT re-place a Taker buy at b1_px!
+    await orch.handle_market_quote(q_mon_hit)
+    bm_after = await repo.get_bot(bot_m.bot_id)
+    assert bm_after is not None
+    assert bm_after.stats_inr.total_buys_executed == 1
+    assert bm_after.center_point_usd == b1_px
+    assert adapter.positions[99003]["size"] == 2  # Still 2 contracts (ONLY the 1 Maker fill, ZERO duplicate Taker buy!)
+    assert bm_after.next_buy_price_usd < b1_px
+    clear_crossing_guard(bot_x.bot_id)
+    clear_crossing_guard(bot_m.bot_id)
+
+
+@pytest.mark.asyncio
+async def test_anti_loop_guards_both_sides_multi_x_sweep_and_private_ws_auth_order():
+    """
+    Verify:
+    1) Duplicate crossing guard blocks both Buy and Sell retries for the same (C, target_px).
+    2) Multi-x 4-rung resting sweep filling in the same timestamp updates C to the furthest filled rung (B4).
+    3) DeltaWebSocketManager sends subscribe ONLY after key-auth succeeds and detects channel-level auth errors.
+    """
+    import json
+    from app.adapters.delta_ws import DeltaWebSocketManager
+    from app.core.grid_sync import clear_crossing_guard, sync_sliding_grid_with_exchange
+    from app.models.domain import GridOrderSlot, OrderRecord, OrderSide
+
+    redis = RedisManager(url="")
+    repo = TradingRepository(redis=redis)
+    xaut = ProductSpec(product_id=99002, symbol="XAUTUSD", tick_size=Decimal("0.01"), contract_value=Decimal("0.001"))
+
+    class ImmediateClosedAdapter(FakeDeltaExchangeAdapter):
+        def __init__(self):
+            super().__init__(initial_wallet_inr=Decimal("500000"))
+            self.products[99002] = xaut
+            self.buy_calls = 0
+            self.sell_calls = 0
+
+        async def place_order(self, product_id, size, side, limit_price, client_order_id, post_only=False, reduce_only=False, order_type="limit_order"):
+            if side == "buy":
+                self.buy_calls += 1
+            else:
+                self.sell_calls += 1
+            raw = await super().place_order(
+                product_id, size, side, limit_price, client_order_id, post_only=post_only, reduce_only=reduce_only, order_type=order_type
+            )
+            imm = raw.pop("immediate_fill", None)
+            if imm is not None:
+                raw["state"] = "closed"
+                raw["unfilled_size"] = 0
+                raw["average_fill_price"] = imm["price"]
+                for f in self.fills:
+                    if f.get("fill_id") == imm.get("fill_id"):
+                        f.pop("client_order_id", None)
+                        f["id"] = f["fill_id"]
+            return raw
+
+    adapter = ImmediateClosedAdapter()
+    q_crash = MarketQuote(symbol="XAUTUSD", ltp=Decimal("3773.10"), mark_price=Decimal("3773.10"), best_bid=Decimal("3773.05"), best_ask=Decimal("3773.10"))
+    adapter.quotes["XAUTUSD"] = q_crash
+
+    bot = BotDocument(
+        bot_id="bot_dual_guard",
+        name="Dual Guard Bot",
+        environment=EnvironmentProfile.INDIA_MAINNET,
+        symbol="XAUTUSD",
+        product_id=99002,
+        contract_value=Decimal("0.001"),
+        status=BotStatus.ARMED_FLAT,
+        initial_start_ltp_usd=Decimal("3780.97"),
+        center_point_usd=Decimal("3780.97"),
+        strategy_config=StrategyConfig(
+            strategy_mode="RECORDED_POINT_GRID",
+            exit_mode="FIXED_LIMIT_BOOK",
+            buy_dip_pct=Decimal("0.001"),
+            sell_profit_pct=Decimal("0.001"),
+            tp_mode="STRICT_GROSS_PCT",
+            order_size_mode="CONTRACTS",
+            order_size_value=Decimal("1"),
+            leverage=1,
+            grid_window_size=5,
+        ),
+    )
+    clear_crossing_guard(bot.bot_id)
+    await repo.save_bot(bot)
+    now = datetime.now(timezone.utc)
+
+    # 1a. Duplicate crossing BUY blocked when C hasn't moved
+    await sync_sliding_grid_with_exchange(
+        bot=bot, open_lots=[], repo=repo, adapter=adapter, product=xaut, quote=q_crash, book=None,
+        exchange_open_orders=[], exch_long_qty=0, wallet_avail_inr=Decimal("500000"), now=now,
+        allow_buys=True, immediate_fill_cb=None,
+    )
+    await sync_sliding_grid_with_exchange(
+        bot=bot, open_lots=[], repo=repo, adapter=adapter, product=xaut, quote=q_crash, book=None,
+        exchange_open_orders=[], exch_long_qty=1, wallet_avail_inr=Decimal("500000"), now=now,
+        allow_buys=True, immediate_fill_cb=None,
+    )
+    assert adapter.buy_calls == 1
+    assert "DUPLICATE_CROSSING_BUY_BLOCKED" in (bot.last_safeguard_reason or "")
+
+    # 1b. Duplicate crossing SELL blocked when C hasn't moved (and returns needs_reconcile without KeyError!)
+    adapter.sell_calls = 0
+    adapter.positions[99002] = {"size": 5, "entry_price": Decimal("3760.00"), "margin_inr": Decimal("1600")}
+    bot.center_point_usd = Decimal("3762.00")
+    bot.active_sell_orders = []
+    q_up = MarketQuote(symbol="XAUTUSD", ltp=Decimal("3766.50"), mark_price=Decimal("3766.50"), best_bid=Decimal("3766.50"), best_ask=Decimal("3766.55"))
+    adapter.quotes["XAUTUSD"] = q_up
+    s_res1 = await sync_sliding_grid_with_exchange(
+        bot=bot, open_lots=[], repo=repo, adapter=adapter, product=xaut, quote=q_up, book=None,
+        exchange_open_orders=[], exch_long_qty=5, wallet_avail_inr=Decimal("500000"), now=now,
+        allow_buys=True, immediate_fill_cb=None,
+    )
+    assert "needs_reconcile" in s_res1 and s_res1["needs_reconcile"] is True
+    await sync_sliding_grid_with_exchange(
+        bot=bot, open_lots=[], repo=repo, adapter=adapter, product=xaut, quote=q_up, book=None,
+        exchange_open_orders=[], exch_long_qty=4, wallet_avail_inr=Decimal("500000"), now=now,
+        allow_buys=True, immediate_fill_cb=None,
+    )
+    assert adapter.sell_calls == 1
+    assert "DUPLICATE_CROSSING_SELL_BLOCKED" in (bot.last_safeguard_reason or "")
+
+    # 2. Multi-x 4-rung instant dip sweep with IDENTICAL timestamp -> C finishes at lowest rung B4 ($3765.85)!
+    bot_sw = bot.model_copy(update={"bot_id": "bot_sweep4", "center_point_usd": Decimal("3780.97"), "active_buy_orders": [], "active_sell_orders": []})
+    bot_sw.stats_inr.total_buys_executed = 0
+    await repo.save_bot(bot_sw)
+    same_ts = datetime.now(timezone.utc).isoformat()
+    sweep_adapter = FakeDeltaExchangeAdapter(initial_wallet_inr=Decimal("500000"))
+    sweep_adapter.products[99002] = xaut
+    sweep_adapter.quotes["XAUTUSD"] = MarketQuote(symbol="XAUTUSD", ltp=Decimal("3765.00"), mark_price=Decimal("3765.00"), best_bid=Decimal("3764.95"), best_ask=Decimal("3765.00"))
+    sweep_adapter.positions[99002] = {"size": 4, "entry_price": Decimal("3771.51"), "margin_inr": Decimal("1280")}
+    # Feed fills in REVERSE order (lowest price first, like Delta newest-first!) with identical timestamp and NO client_order_id
+    for i, px in enumerate([Decimal("3765.85"), Decimal("3769.62"), Decimal("3773.40"), Decimal("3777.18")], start=1):
+        oid = f"oid_sw_{i}"
+        await repo.save_order(
+            OrderRecord(
+                client_order_id=f"coid_sw_{i}", exchange_order_id=oid, bot_id=bot_sw.bot_id,
+                environment=EnvironmentProfile.INDIA_MAINNET, symbol="XAUTUSD", product_id=99002,
+                side=OrderSide.BUY, limit_price=px, size=1, unfilled_size=1, state="open",
+            )
+        )
+        sweep_adapter.fills.append(
+            {"id": f"fill_sw_{i}", "order_id": oid, "product_id": 99002, "side": "buy", "size": 1, "price": str(px), "ts": same_ts}
+        )
+    rec_sw = await reconcile_bot_with_exchange(bot_sw, repo, sweep_adapter, xaut, run_startup_catchup=False, place_orders=False)
+    assert rec_sw["missed_fills_applied"] == 4
+    assert bot_sw.stats_inr.total_buys_executed == 4
+    assert bot_sw.center_point_usd == Decimal("3765.85")
+
+    # 3. Private WS auth-before-subscribe & channel error detection
+    sent_frames: list[dict] = []
+
+    class FakeWsConn:
+        async def send(self, txt: str):
+            sent_frames.append(json.loads(txt))
+
+    ws_mgr = DeltaWebSocketManager(ws_public_url="", ws_private_url="wss://example.com", api_key="k", api_secret="s")
+    ws_mgr._private_ws = FakeWsConn()
+    assert ws_mgr._private_subscribed is False
+    assert await ws_mgr._handle_private_message(json.dumps({"type": "key-auth", "success": True, "status": "authenticated"})) is False
+    assert ws_mgr._private_subscribed is True
+    assert len(sent_frames) == 1 and sent_frames[0]["type"] == "subscribe"
+    assert {c["name"] for c in sent_frames[0]["payload"]["channels"]} == {"orders", "user_trades", "positions"}
+    assert await ws_mgr._handle_private_message(
+        json.dumps({"type": "subscriptions", "channels": [{"name": "user_trades", "error": "Unauthorized user"}]})
+    ) is True
+    assert ws_mgr.private_connected is False
+    assert ws_mgr._private_subscribed is False
+    clear_crossing_guard(bot.bot_id)
+
+

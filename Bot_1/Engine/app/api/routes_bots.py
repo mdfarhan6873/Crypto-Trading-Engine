@@ -28,6 +28,7 @@ from app.core.grid_sync import (
     _cancel_orders_parallel,
     build_client_order_id,
     cancel_all_grid_orders,
+    clear_crossing_guard,
     sync_sliding_grid_with_exchange,
 )
 from app.core.reconciler import (
@@ -795,6 +796,7 @@ async def refresh_bot_orders(
             )
 
         cancelled_orders = await cancel_all_grid_orders(bot, adapter, repo=None)
+        clear_crossing_guard(bot_id)
         bot.last_safeguard_reason = None
         bot.cooldown_until = None
         bot.active_sell_trailing_peak_usd = None
@@ -906,6 +908,7 @@ async def refresh_bot_orders(
             ),
             wallet_lock=orch.wallet_margin_lock,
             fresh_wallet_cb=_fresh_wallet,
+            allow_crossing=False,
         )
 
         if grid_res.get("needs_reconcile") or grid_res.get("any_fill"):
@@ -1091,6 +1094,7 @@ async def delete_bot(
         deleted = await orch.repo.delete_bot(bot_id, purge_history=purge_history)
 
     orch.bot_locks.pop(bot_id, None)
+    clear_crossing_guard(bot_id)
     orch.invalidate_wallet_cache(bot.environment, user_id=owner_id)
     await orch.broadcast(
         {"event": "bot_status_changed", "data": {"bot_id": bot_id, "deleted": deleted}},

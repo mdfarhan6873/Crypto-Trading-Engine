@@ -235,7 +235,15 @@ async def reconcile_bot_with_exchange(
     missed_fills_applied = 0
     bot_cutoff = bot.created_at - timedelta(seconds=10)
     epoch_floor = datetime.min.replace(tzinfo=timezone.utc)
-    for f in sorted(fills, key=lambda x: _parse_iso_dt(x.get("ts") or x.get("created_at")) or epoch_floor):
+    def _fill_chrono_key(x: dict[str, Any]) -> tuple[datetime, int, Decimal]:
+        dt = _parse_iso_dt(x.get("ts") or x.get("created_at")) or epoch_floor
+        side_x = str(x.get("side") or "").lower()
+        px_x = to_decimal(x.get("price"), ZERO)
+        # If multiple resting rungs fill in the exact same timestamp during a multi-x sweep,
+        # buys sweep top-down (-px) and sells sweep bottom-up (+px) so C finishes at the furthest rung.
+        return (dt, 0 if side_x == "buy" else 1, -px_x if side_x == "buy" else px_x)
+
+    for f in sorted(fills, key=_fill_chrono_key):
         fid = str(f.get("fill_id") or f.get("id") or "")
         if not fid:
             continue
@@ -246,14 +254,21 @@ async def reconcile_bot_with_exchange(
         meta = f.get("meta_data") if isinstance(f.get("meta_data"), dict) else {}
         coid = str(f.get("client_order_id") or meta.get("client_order_id") or "")
         ex_oid = str(f.get("order_id") or "")
-        belongs_to_bot = coid.startswith(prefix) or (ex_oid and ex_oid in known_exch_oids)
-        if not belongs_to_bot:
-            continue
-
+        # Look up persisted OrderRecord BEFORE ownership check because real Delta REST `/v2/fills`
+        # omits `client_order_id` and immediate fills may not be in `bot.active_*_orders`.
         ord_rec = (
             (await repo.get_order_by_client_id(coid, user_id=bot.user_id) if coid else None)
             or (await repo.get_order_by_exchange_id(ex_oid, user_id=bot.user_id) if ex_oid else None)
         )
+        belongs_to_bot = (
+            coid.startswith(prefix)
+            or (ex_oid and ex_oid in known_exch_oids)
+            or (ord_rec is not None and ord_rec.bot_id == bot.bot_id)
+        )
+        if not belongs_to_bot:
+            continue
+        if not coid and ord_rec is not None and ord_rec.client_order_id:
+            coid = ord_rec.client_order_id
         if ord_rec is not None and ord_rec.state == "closed" and ord_rec.unfilled_size == 0:
             continue
 
@@ -443,6 +458,72 @@ async def reconcile_bot_with_exchange(
     mismatch_detected = False
 
     if exch_long_qty > local_qty:
+        # Before assuming surplus is an external manual buy (which would NOT update Center C),
+        # check whether any disappeared bot buy order actually filled while `/v2/fills` lagged.
+        if bot.strategy_config.strategy_mode == "RECORDED_POINT_GRID":
+            missing_buy_slots = [
+                s
+                for s in bot.active_buy_orders
+                if s.client_order_id
+                and s.client_order_id not in open_coids
+                and (not s.exchange_order_id or s.exchange_order_id not in open_oids)
+            ]
+            for bslot in missing_buy_slots:
+                coid = bslot.client_order_id
+                if not coid:
+                    continue
+                rec = await repo.get_order_by_client_id(coid, user_id=bot.user_id)
+                if rec is not None and rec.state == "closed" and rec.unfilled_size == 0:
+                    continue
+                try:
+                    ex_ord = await adapter.get_order_by_client_id(coid)
+                except Exception:
+                    ex_ord = None
+                if ex_ord and str(ex_ord.get("state", "")).lower() in {"filled", "closed"}:
+                    filled_sz = max(
+                        0,
+                        int(Decimal(str(ex_ord.get("size") or bslot.size or 0)))
+                        - int(Decimal(str(ex_ord.get("unfilled_size") or 0))),
+                    )
+                    fill_px = to_decimal(ex_ord.get("average_fill_price"), ZERO) or to_decimal(
+                        ex_ord.get("limit_price"), bslot.target_price_usd
+                    )
+                    if filled_sz > 0 and fill_px > ZERO:
+                        ex_oid = str(ex_ord.get("id") or bslot.exchange_order_id or "")
+                        synth_fid = f"ordfill_{ex_oid or coid}"
+                        role_str = "maker" if bool(ex_ord.get("post_only", True)) else "taker"
+                        is_new = await repo.record_trade_if_new(
+                            TradeFill(
+                                fill_id=synth_fid,
+                                bot_id=bot.bot_id,
+                                user_id=bot.user_id,
+                                client_order_id=coid,
+                                exchange_order_id=ex_oid,
+                                environment=bot.environment,
+                                symbol=bot.symbol,
+                                side=OrderSide.BUY,
+                                price_usd=fill_px,
+                                size=filled_sz,
+                                role=role_str,
+                                fee_inr=ZERO,
+                                gst_inr=ZERO,
+                            )
+                        )
+                        if is_new:
+                            if rec is not None:
+                                rec.exchange_order_id = ex_oid or rec.exchange_order_id
+                                rec.unfilled_size = 0
+                                rec.state = "closed"
+                                await repo.save_order(rec)
+                            lot, ep = apply_buy_fill(
+                                bot, open_lots, fill_px, filled_sz, ZERO, ZERO, product, quote, ex_oid, coid, now
+                            )
+                            await repo.save_lot(lot)
+                            await repo.add_execution_point(ep)
+                            missed_fills_applied += 1
+                            local_qty = sum(l.remaining_contracts for l in open_lots if l.remaining_contracts > 0)
+
+    if exch_long_qty > local_qty:
         _SETTLEMENT_WAIT_SINCE.pop(bot.bot_id, None)
         surplus = exch_long_qty - local_qty
         exch_entry = to_decimal(exchange_pos.get("entry_price") if exchange_pos else None, quote.ltp)
@@ -518,6 +599,65 @@ async def reconcile_bot_with_exchange(
                                 "status": "waiting_fill_settlement",
                                 "reconciled_at": now.isoformat(),
                             }
+                        # Real Delta returned average_fill_price on a filled bot sell whose /v2/fills lagged ->
+                        # settle via apply_recorded_grid_sell_fill so Center C moves cleanly instead of freezing.
+                        if ex_ord.get("average_fill_price") is not None:
+                            filled_sz = max(
+                                0,
+                                int(Decimal(str(ex_ord.get("size") or 0)))
+                                - int(Decimal(str(ex_ord.get("unfilled_size") or 0))),
+                            )
+                            fill_px = to_decimal(ex_ord.get("average_fill_price"), ZERO)
+                            if filled_sz > 0 and fill_px > ZERO:
+                                ex_oid = str(ex_ord.get("id") or "")
+                                synth_fid = f"ordfill_{ex_oid or coid}"
+                                role_str = "maker" if bool(ex_ord.get("post_only", True)) else "taker"
+                                is_new = await repo.record_trade_if_new(
+                                    TradeFill(
+                                        fill_id=synth_fid,
+                                        bot_id=bot.bot_id,
+                                        user_id=bot.user_id,
+                                        client_order_id=coid,
+                                        exchange_order_id=ex_oid,
+                                        environment=bot.environment,
+                                        symbol=bot.symbol,
+                                        side=OrderSide.SELL,
+                                        price_usd=fill_px,
+                                        size=filled_sz,
+                                        role=role_str,
+                                        fee_inr=ZERO,
+                                        gst_inr=ZERO,
+                                    )
+                                )
+                                if is_new:
+                                    if rec is not None:
+                                        rec.exchange_order_id = ex_oid or rec.exchange_order_id
+                                        rec.unfilled_size = 0
+                                        rec.state = "closed"
+                                        await repo.save_order(rec)
+                                    mod_lots, ep = apply_recorded_grid_sell_fill(
+                                        bot, open_lots, fill_px, filled_sz, ZERO, ZERO, product, now,
+                                        order_id=ex_oid, client_order_id=coid,
+                                    )
+                                    for l in mod_lots:
+                                        await repo.save_lot(l)
+                                    await repo.add_execution_point(ep)
+                                    await repo.add_pnl_entry(
+                                        {
+                                            "event_id": f"pnl_{uuid4().hex[:10]}",
+                                            "bot_id": bot.bot_id,
+                                            "user_id": bot.user_id,
+                                            "lot_id": ep.lot_id,
+                                            "environment": bot.environment.value,
+                                            "symbol": bot.symbol,
+                                            "event_type": "LOT_PROFIT_CLOSE",
+                                            "net_amount_inr": ep.net_pnl_inr or ZERO,
+                                            "fee_inr": ZERO,
+                                            "gst_inr": ZERO,
+                                        }
+                                    )
+                                    missed_fills_applied += 1
+                                    local_qty = sum(l.remaining_contracts for l in open_lots if l.remaining_contracts > 0)
                         settled_coids_to_prune.add(coid)
                 except Exception:
                     pass
@@ -527,65 +667,66 @@ async def reconcile_bot_with_exchange(
             bot.active_sell_orders = [
                 s for s in bot.active_sell_orders if s.client_order_id not in settled_coids_to_prune
             ]
-        mismatch_detected = True
-        deficit = local_qty - exch_long_qty
-        for lot in sorted((l for l in open_lots if l.remaining_contracts > 0), key=lambda x: x.sequence_no, reverse=True):
-            if deficit <= 0:
-                break
-            reduce_by = min(deficit, lot.remaining_contracts)
-            lot.remaining_contracts -= reduce_by
-            deficit -= reduce_by
-            if lot.remaining_contracts == 0:
-                if lot.exit_order_id and (lot.exit_order_id in open_oids or (lot.exit_client_oid or "") in open_coids):
-                    try:
-                        await adapter.cancel_order(lot.exit_order_id, bot.product_id)
-                    except Exception:
-                        pass
-                lot.exit_order_id = None
-                lot.exit_client_oid = None
-                lot.status = LotStatus.MANUAL_CLOSED
-                lot.closed_at = now
-                lot.chart_line["visible"] = False
-            await repo.save_lot(lot)
+        if exch_long_qty < local_qty:
+            mismatch_detected = True
+            deficit = local_qty - exch_long_qty
+            for lot in sorted((l for l in open_lots if l.remaining_contracts > 0), key=lambda x: x.sequence_no, reverse=True):
+                if deficit <= 0:
+                    break
+                reduce_by = min(deficit, lot.remaining_contracts)
+                lot.remaining_contracts -= reduce_by
+                deficit -= reduce_by
+                if lot.remaining_contracts == 0:
+                    if lot.exit_order_id and (lot.exit_order_id in open_oids or (lot.exit_client_oid or "") in open_coids):
+                        try:
+                            await adapter.cancel_order(lot.exit_order_id, bot.product_id)
+                        except Exception:
+                            pass
+                    lot.exit_order_id = None
+                    lot.exit_client_oid = None
+                    lot.status = LotStatus.MANUAL_CLOSED
+                    lot.closed_at = now
+                    lot.chart_line["visible"] = False
+                await repo.save_lot(lot)
 
-        if exch_long_qty == 0 and bot.active_sell_exchange_oid:
-            try:
-                await adapter.cancel_order(bot.active_sell_exchange_oid, bot.product_id)
-            except Exception:
-                pass
-            bot.active_sell_exchange_oid = None
-            bot.active_sell_client_oid = None
-            bot.active_sell_order_price_usd = None
-            bot.active_sell_order_size = 0
+            if exch_long_qty == 0 and bot.active_sell_exchange_oid:
+                try:
+                    await adapter.cancel_order(bot.active_sell_exchange_oid, bot.product_id)
+                except Exception:
+                    pass
+                bot.active_sell_exchange_oid = None
+                bot.active_sell_client_oid = None
+                bot.active_sell_order_price_usd = None
+                bot.active_sell_order_size = 0
 
-        if bot.status not in {BotStatus.PAUSED, BotStatus.STOPPED}:
-            bot.status = BotStatus.ARMED_FLAT if exch_long_qty == 0 else BotStatus.HOLDING_ACTIVE
-        bot.last_safeguard_reason = f"EXTERNAL_CLOSE_SYNCED (exch={exch_long_qty}, prev_local={local_qty})"
-        await repo.add_execution_point(
-            ExecutionPoint(
-                event_id=f"exec_{uuid4().hex[:10]}",
-                bot_id=bot.bot_id,
-                user_id=bot.user_id,
-                action="EXTERNAL_SYNC",
-                contracts_delta=-(local_qty - exch_long_qty),
-                net_contracts_after=exch_long_qty,
-                execution_price_usd=quote.ltp,
-                prev_center_usd=bot.center_point_usd,
-                new_center_usd=bot.center_point_usd,
-                executed_at=now,
+            if bot.status not in {BotStatus.PAUSED, BotStatus.STOPPED}:
+                bot.status = BotStatus.ARMED_FLAT if exch_long_qty == 0 else BotStatus.HOLDING_ACTIVE
+            bot.last_safeguard_reason = f"EXTERNAL_CLOSE_SYNCED (exch={exch_long_qty}, prev_local={local_qty})"
+            await repo.add_execution_point(
+                ExecutionPoint(
+                    event_id=f"exec_{uuid4().hex[:10]}",
+                    bot_id=bot.bot_id,
+                    user_id=bot.user_id,
+                    action="EXTERNAL_SYNC",
+                    contracts_delta=-(local_qty - exch_long_qty),
+                    net_contracts_after=exch_long_qty,
+                    execution_price_usd=quote.ltp,
+                    prev_center_usd=bot.center_point_usd,
+                    new_center_usd=bot.center_point_usd,
+                    executed_at=now,
+                )
             )
-        )
-        await repo.log_event(
-            SystemEvent(
-                event_id=f"evt_{uuid4().hex[:10]}",
-                user_id=bot.user_id,
-                severity="WARN",
-                category="RECONCILIATION",
-                bot_id=bot.bot_id,
-                message=bot.last_safeguard_reason,
-                details={"exchange_qty": exch_long_qty, "local_qty": local_qty},
+            await repo.log_event(
+                SystemEvent(
+                    event_id=f"evt_{uuid4().hex[:10]}",
+                    user_id=bot.user_id,
+                    severity="WARN",
+                    category="RECONCILIATION",
+                    bot_id=bot.bot_id,
+                    message=bot.last_safeguard_reason,
+                    details={"exchange_qty": exch_long_qty, "local_qty": local_qty},
+                )
             )
-        )
     else:
         _SETTLEMENT_WAIT_SINCE.pop(bot.bot_id, None)
 
@@ -623,6 +764,7 @@ async def reconcile_bot_with_exchange(
             now=now,
             allow_buys=allow_buys,
             force_sell_first=False,
+            allow_crossing=False,
         )
         restored_sells = grid_res["placed_sells"]
         bot.margin_state_inr.funds_exhausted = grid_res["funds_exhausted"]

@@ -63,6 +63,7 @@ class DeltaWebSocketManager:
         self._public_ws: Any = None
         self._private_ws: Any = None
         self._private_first_connect: bool = True
+        self._private_subscribed: bool = False
         self._tasks: list[asyncio.Task[None]] = []
 
     async def start(self) -> None:
@@ -139,6 +140,24 @@ class DeltaWebSocketManager:
                 await asyncio.sleep(backoff)
                 backoff = min(30.0, backoff * 2)
 
+    async def _send_private_subscribe(self, ws: Any) -> None:
+        """Subscribe to private order/fill/position channels ONLY after key-auth succeeds."""
+        await ws.send(
+            json.dumps(
+                {
+                    "type": "subscribe",
+                    "payload": {
+                        "channels": [
+                            {"name": "orders", "symbols": ["all"]},
+                            {"name": "user_trades", "symbols": ["all"]},
+                            {"name": "positions", "symbols": ["all"]},
+                        ]
+                    },
+                }
+            )
+        )
+        self._private_subscribed = True
+
     async def _run_private_loop(self) -> None:
         backoff = 1.0
         self._private_first_connect = True
@@ -146,6 +165,7 @@ class DeltaWebSocketManager:
             try:
                 async with websockets.connect(self.ws_private_url, ping_interval=15, ping_timeout=10) as ws:
                     self._private_ws = ws
+                    self._private_subscribed = False
                     offset = self.time_offset_fn() if self.time_offset_fn is not None else 0
                     ts = str(int(time.time() + offset))
                     sig = hmac.new(
@@ -153,25 +173,12 @@ class DeltaWebSocketManager:
                         f"GET{ts}/live".encode("utf-8"),
                         hashlib.sha256,
                     ).hexdigest()
+                    # Per Delta Exchange WS spec, send key-auth FIRST and subscribe ONLY after key-auth succeeds
                     await ws.send(
                         json.dumps(
                             {
                                 "type": "key-auth",
                                 "payload": {"api-key": self.api_key, "signature": sig, "timestamp": ts},
-                            }
-                        )
-                    )
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "type": "subscribe",
-                                "payload": {
-                                    "channels": [
-                                        {"name": "orders", "symbols": ["all"]},
-                                        {"name": "user_trades", "symbols": ["all"]},
-                                        {"name": "positions", "symbols": ["all"]},
-                                    ]
-                                },
                             }
                         )
                     )
@@ -190,6 +197,7 @@ class DeltaWebSocketManager:
                 break
             except Exception as exc:
                 self.private_connected = False
+                self._private_subscribed = False
                 self._private_ws = None
                 self.last_error = f"Private WS: {exc}"
                 logger.warning("Private WS disconnected: %s", exc)
@@ -197,6 +205,7 @@ class DeltaWebSocketManager:
                 backoff = min(30.0, backoff * 2)
                 continue
             self.private_connected = False
+            self._private_subscribed = False
             self._private_ws = None
             if self._running:
                 await asyncio.sleep(backoff)
@@ -235,27 +244,60 @@ class DeltaWebSocketManager:
         msg_type = str(data.get("type", "")).lower()
         payload = data.get("payload")
         payload_status = str(payload.get("status", "")).lower() if isinstance(payload, dict) else ""
+        top_status = str(data.get("status", "")).lower()
+
+        # Detect channel-level subscription errors (e.g. "Unauthorized user" on user_trades/orders)
+        sub_err: str | None = None
+        if msg_type == "subscriptions":
+            channels = data.get("channels") or (payload.get("channels") if isinstance(payload, dict) else None) or []
+            if isinstance(channels, list):
+                for ch in channels:
+                    if isinstance(ch, dict) and ch.get("error"):
+                        sub_err = f"{ch.get('name', 'channel')}: {ch.get('error')}"
+                        break
 
         is_auth_fail = (
             msg_type == "error"
             or data.get("success") is False
-            or (msg_type == "key-auth" and (bool(data.get("error")) or payload_status in {"failed", "error", "unauthorized", "rejected"}))
+            or bool(sub_err)
+            or (
+                msg_type == "key-auth"
+                and (
+                    bool(data.get("error"))
+                    or payload_status in {"failed", "error", "unauthorized", "rejected"}
+                    or top_status in {"failed", "error", "unauthorized", "rejected", "invalid_signature", "request_expired", "ip_not_whitelisted"}
+                )
+            )
         )
         if is_auth_fail:
             err_msg = str(
-                data.get("message")
+                sub_err
+                or data.get("message")
                 or data.get("error")
                 or (payload.get("status") if isinstance(payload, dict) else None)
+                or top_status
                 or data
             )
             self.private_connected = False
+            self._private_subscribed = False
             self.last_error = f"Private WS: {err_msg}"
             self.audit_buffer.append({"kind": "WS_PRIVATE_ERROR", "payload": data})
             logger.warning("Delta private WS error payload: %s", data)
             err_low = err_msg.lower()
-            if msg_type == "key-auth" or "auth" in err_low or "signature" in err_low or "key" in err_low or "ip" in err_low:
+            if (
+                msg_type == "key-auth"
+                or bool(sub_err)
+                or "auth" in err_low
+                or "signature" in err_low
+                or "key" in err_low
+                or "ip" in err_low
+                or "forbidden" in err_low
+            ):
                 return True
             return False
+
+        if msg_type == "key-auth" and self._private_ws is not None and not self._private_subscribed:
+            await self._send_private_subscribe(self._private_ws)
 
         if msg_type in {"key-auth", "subscriptions", "orders", "user_trades", "positions"}:
             if not self.private_connected:

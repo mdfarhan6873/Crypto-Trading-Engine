@@ -969,27 +969,38 @@ class BotOrchestrator:
             or (await self.repo.get_order_by_exchange_id(ex_oid, user_id=uid) if ex_oid else None)
         )
         if not order_rec:
+            bots = await self.repo.list_bots(environment=env.value, user_id=uid)
+            matched_bot = None
             if coid.startswith("b1_"):
-                bots = await self.repo.list_bots(environment=env.value, user_id=uid)
                 matched_bot = next((b for b in bots if coid.startswith(bot_order_prefix(b.bot_id))), None)
-                if matched_bot is not None:
-                    async with self._get_bot_lock(matched_bot.bot_id):
-                        order_rec = (
-                            (await self.repo.get_order_by_client_id(coid, user_id=uid) if coid else None)
-                            or (await self.repo.get_order_by_exchange_id(ex_oid, user_id=uid) if ex_oid else None)
-                        )
-                        if order_rec is not None:
-                            bot = await self.repo.get_bot(matched_bot.bot_id, user_id=uid)
-                            product = self.products.get(matched_bot.symbol)
-                            if bot and product:
-                                open_lots = await self.repo.list_lots(bot.bot_id, only_open=True, user_id=bot.user_id)
-                                filled_now = await self._process_exchange_fill_locked(
-                                    env, fill, bot, open_lots, order_rec, product
-                                )
-                                await self.repo.save_bot(bot)
-                                if filled_now:
-                                    self._schedule_debounced_reconcile(bot.bot_id, delay=0.5, user_id=bot.user_id)
-                                return
+            elif fill.get("product_id") is not None:
+                try:
+                    f_pid = int(fill.get("product_id"))
+                    matched_bot = next(
+                        (b for b in bots if b.product_id == f_pid and b.status != BotStatus.STOPPED),
+                        None,
+                    )
+                except Exception:
+                    matched_bot = None
+            if matched_bot is not None:
+                async with self._get_bot_lock(matched_bot.bot_id):
+                    order_rec = (
+                        (await self.repo.get_order_by_client_id(coid, user_id=uid) if coid else None)
+                        or (await self.repo.get_order_by_exchange_id(ex_oid, user_id=uid) if ex_oid else None)
+                    )
+                    if order_rec is not None:
+                        bot = await self.repo.get_bot(matched_bot.bot_id, user_id=uid)
+                        product = self.products.get(matched_bot.symbol)
+                        if bot and product:
+                            open_lots = await self.repo.list_lots(bot.bot_id, only_open=True, user_id=bot.user_id)
+                            filled_now = await self._process_exchange_fill_locked(
+                                env, fill, bot, open_lots, order_rec, product
+                            )
+                            await self.repo.save_bot(bot)
+                            if filled_now:
+                                self._schedule_debounced_reconcile(bot.bot_id, delay=0.5, user_id=bot.user_id)
+                            return
+                if coid.startswith("b1_"):
                     self._schedule_debounced_reconcile(matched_bot.bot_id, delay=0.5, user_id=uid)
             return
 
@@ -1068,6 +1079,7 @@ class BotOrchestrator:
                         ),
                         wallet_lock=self.wallet_margin_lock,
                         fresh_wallet_cb=_post_fill_fresh_wallet,
+                        allow_crossing=False,
                     )
                     await self.repo.save_bot(bot)
                     if grid_res["needs_reconcile"] or grid_res["any_fill"] or (pos_res is not None and total_held != local_held):
@@ -1240,9 +1252,9 @@ class BotOrchestrator:
             return True
         if force_sell_first:
             return True
-        if bot.active_sell_orders and bot.active_sell_orders[0].state != "open" and quote.best_bid >= bot.active_sell_orders[0].target_price_usd:
+        if bot.active_sell_orders and quote.best_bid >= bot.active_sell_orders[0].target_price_usd:
             return True
-        if allow_buys and bot.active_buy_orders and bot.active_buy_orders[0].state != "open" and quote.best_ask <= bot.active_buy_orders[0].target_price_usd:
+        if allow_buys and bot.active_buy_orders and quote.best_ask <= bot.active_buy_orders[0].target_price_usd:
             return True
         if allow_buys and not bot.active_buy_orders:
             if compute_usable_inr_budget(bot, wallet_avail) > Decimal("1"):
@@ -1338,7 +1350,14 @@ class BotOrchestrator:
                         }
                     )
                 )
-                force_sell_first = plan.grid_sell_intent is not None
+                force_sell_first = (
+                    plan.grid_sell_intent is not None
+                    and (
+                        not plan.grid_sell_intent.is_resting_placement
+                        or not bot.active_sell_orders
+                        or bot.active_sell_orders[0].state != "open"
+                    )
+                )
                 needs_sync = (
                     promoted
                     or force_sell_first
@@ -1363,6 +1382,30 @@ class BotOrchestrator:
                         self._live_exch_size[(bot.environment, bot.product_id)] = (total_held, now)
                     else:
                         total_held = local_held
+
+                    # Hard position-drift & disappeared-order gate: if Delta's live position changed
+                    # OR a previously open resting order vanished from Delta's order book, a fill just
+                    # occurred (before WS/15s reconcile processed it). ALWAYS reconcile FIRST so C shifts
+                    # cleanly — NEVER silently re-place the vanished rung at the same price!
+                    live_open_oids = {str(o.get("id") or "") for o in open_orders if o.get("id")}
+                    live_open_coids = {
+                        str(o.get("client_order_id") or "") for o in open_orders if o.get("client_order_id")
+                    }
+                    disappeared_open_slot = any(
+                        s.state == "open"
+                        and (
+                            (s.exchange_order_id and s.exchange_order_id not in live_open_oids)
+                            or (not s.exchange_order_id and s.client_order_id and s.client_order_id not in live_open_coids)
+                        )
+                        for s in (list(bot.active_buy_orders) + list(bot.active_sell_orders))
+                    )
+                    if (pos_res is not None and total_held != local_held) or disappeared_open_slot:
+                        bot.updated_at = now
+                        await self.repo.save_bot(bot)
+                        await reconcile_bot_with_exchange(
+                            bot, self.repo, adapter, product, run_startup_catchup=False
+                        )
+                        return
 
                     async def _fresh_wallet() -> Decimal:
                         try:
@@ -1394,7 +1437,7 @@ class BotOrchestrator:
                         wallet_lock=self.wallet_margin_lock,
                         fresh_wallet_cb=_fresh_wallet,
                     )
-                    if grid_res["needs_reconcile"]:
+                    if grid_res.get("needs_reconcile"):
                         await self.repo.save_bot(bot)
                         await reconcile_bot_with_exchange(
                             bot, self.repo, adapter, product, run_startup_catchup=False
@@ -1432,6 +1475,7 @@ class BotOrchestrator:
                             force_sell_first=False,
                             wallet_lock=self.wallet_margin_lock,
                             fresh_wallet_cb=_fresh_wallet,
+                            allow_crossing=False,
                         )
                     if grid_res["funds_exhausted"] and not bot.active_buy_orders:
                         plan.funds_exhausted = True

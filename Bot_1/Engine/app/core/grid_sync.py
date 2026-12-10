@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import time
 from datetime import datetime
 from decimal import Decimal
 from typing import Any, Awaitable, Callable
+from uuid import uuid4
 
 from app.adapters.base import ExchangeAdapter
 from app.core.center_engine import (
@@ -30,10 +32,98 @@ from app.models.domain import (
     OrderSide,
     PositionLot,
     ProductSpec,
+    SystemEvent,
 )
 from app.utils.decimal_math import ZERO, calc_slot_margin_inr, ceil_to_tick, floor_to_tick, to_decimal
 
 logger = logging.getLogger(__name__)
+
+# Hard defense-in-depth anti-loop guard for BOTH Buy and Sell crossing (post_only=False) orders:
+# 1) Never place two crossing orders for the exact same (bot_id, side, Center C, target_px)
+#    while Center C has not moved (30s lock).
+# 2) Never exceed MAX_CROSSING_ORDERS_PER_MINUTE crossing orders per side within 60 seconds.
+SAME_CENTER_CROSSING_LOCK_SEC = 30.0
+CROSSING_BURST_WINDOW_SEC = 60.0
+MAX_CROSSING_ORDERS_PER_MINUTE = 8
+
+_LAST_CROSSING_ORDER: dict[tuple[str, str], tuple[Decimal, Decimal, float, str]] = {}
+_RECENT_CROSSING_ORDERS: dict[tuple[str, str], list[float]] = {}
+
+
+def clear_crossing_guard(bot_id: str) -> None:
+    """Clear per-bot Buy & Sell crossing guard state (on bot delete, refresh, or test cleanup)."""
+    for side in ("buy", "sell"):
+        _LAST_CROSSING_ORDER.pop((bot_id, side), None)
+        _RECENT_CROSSING_ORDERS.pop((bot_id, side), None)
+
+
+def _can_place_crossing_order(
+    bot_id: str, side: str, center_usd: Decimal, target_px: Decimal
+) -> tuple[bool, str | None]:
+    now_m = time.monotonic()
+    key = (bot_id, side)
+    prev = _LAST_CROSSING_ORDER.get(key)
+    if prev is not None:
+        prev_c, prev_px, prev_ts, _ = prev
+        if prev_c == center_usd and prev_px == target_px and (now_m - prev_ts) < SAME_CENTER_CROSSING_LOCK_SEC:
+            return False, f"DUPLICATE_CROSSING_{side.upper()}_BLOCKED (C={center_usd}, px={target_px})"
+
+    recent = [ts for ts in _RECENT_CROSSING_ORDERS.get(key, []) if (now_m - ts) < CROSSING_BURST_WINDOW_SEC]
+    _RECENT_CROSSING_ORDERS[key] = recent
+    if len(recent) >= MAX_CROSSING_ORDERS_PER_MINUTE:
+        return False, f"RUNAWAY_CROSSING_{side.upper()}_CIRCUIT_BREAKER ({len(recent)} crossing {side}s in 60s)"
+    return True, None
+
+
+def _record_crossing_order(
+    bot_id: str, side: str, center_usd: Decimal, target_px: Decimal, ex_oid: str = ""
+) -> None:
+    now_m = time.monotonic()
+    key = (bot_id, side)
+    _LAST_CROSSING_ORDER[key] = (center_usd, target_px, now_m, ex_oid)
+    recent = [ts for ts in _RECENT_CROSSING_ORDERS.get(key, []) if (now_m - ts) < CROSSING_BURST_WINDOW_SEC]
+    recent.append(now_m)
+    _RECENT_CROSSING_ORDERS[key] = recent
+
+
+def _is_full_immediate_fill(resp: dict[str, Any]) -> bool:
+    resp_state = str(resp.get("state", "")).lower()
+    if resp_state == "closed":
+        return True
+    raw_unfilled = resp.get("unfilled_size")
+    if raw_unfilled is not None and str(raw_unfilled).strip() != "":
+        try:
+            return int(Decimal(str(raw_unfilled))) == 0
+        except Exception:
+            return False
+    return False
+
+
+def _synthesize_immediate_fill_from_order_resp(
+    resp: dict[str, Any],
+    ord_rec: OrderRecord,
+    fallback_px: Decimal,
+    post_only: bool,
+) -> dict[str, Any]:
+    """Build a fill payload directly from real Delta POST /v2/orders closed response so C moves immediately."""
+    avg_px = to_decimal(resp.get("average_fill_price"), ZERO)
+    if avg_px <= ZERO:
+        avg_px = to_decimal(resp.get("limit_price"), fallback_px) or fallback_px
+    fill_payload: dict[str, Any] = {
+        "fill_id": f"ordfill_{ord_rec.exchange_order_id or ord_rec.client_order_id}",
+        "order_id": ord_rec.exchange_order_id or "",
+        "client_order_id": ord_rec.client_order_id,
+        "product_id": ord_rec.product_id,
+        "side": ord_rec.side.value,
+        "price": str(avg_px),
+        "size": ord_rec.size,
+        "role": "maker" if post_only else "taker",
+    }
+    raw_comm = resp.get("paid_commission")
+    if raw_comm is not None and str(raw_comm).strip() != "" and to_decimal(raw_comm, ZERO) != ZERO:
+        fill_payload["commission"] = str(raw_comm)
+        fill_payload["settling_asset_symbol"] = "USD"
+    return fill_payload
 
 
 def bot_order_prefix(bot_id: str) -> str:
@@ -162,6 +252,7 @@ async def sync_sliding_grid_with_exchange(
     immediate_fill_cb: Callable[[dict[str, Any], OrderRecord], Awaitable[bool]] | None = None,
     wallet_lock: asyncio.Lock | None = None,
     fresh_wallet_cb: Callable[[], Awaitable[Decimal]] | None = None,
+    allow_crossing: bool = True,
 ) -> dict[str, Any]:
     """
     Reconcile up to 5 Sell orders above Center C (capped by available holdings)
@@ -301,8 +392,41 @@ async def sync_sliding_grid_with_exchange(
                 continue
 
             # Submit exact fixed +Jump% grid target_px (never adjusted by Bid/Ask)
-            post_only = False if (can_cross or (quote.ltp > ZERO and quote.ltp >= target_px)) else True
+            can_cross_sell = (
+                allow_crossing
+                and idx == 0
+                and (can_cross or (quote.ltp > ZERO and quote.ltp >= target_px))
+            )
+            post_only = False if can_cross_sell else True
             submit_px = target_px
+
+            if not post_only:
+                cross_ok, cross_reason = _can_place_crossing_order(
+                    bot.bot_id, "sell", bot.center_point_usd, submit_px
+                )
+                if not cross_ok:
+                    logger.warning("Runaway crossing sell guard blocked %s: %s", bot.bot_id, cross_reason)
+                    bot.last_safeguard_reason = cross_reason
+                    needs_reconcile = True
+                    try:
+                        await repo.log_event(
+                            SystemEvent(
+                                event_id=f"evt_{uuid4().hex[:10]}",
+                                user_id=bot.user_id,
+                                severity="CRITICAL" if "CIRCUIT_BREAKER" in (cross_reason or "") else "WARN",
+                                category="RUNAWAY_ORDER_GUARD",
+                                bot_id=bot.bot_id,
+                                message=f"{bot.symbol}: {cross_reason}",
+                                details={
+                                    "center_point_usd": str(bot.center_point_usd),
+                                    "target_price_usd": str(submit_px),
+                                    "ltp": str(quote.ltp),
+                                },
+                            )
+                        )
+                    except Exception:
+                        pass
+                    break
 
             bot.order_nonce += 1
             coid = build_client_order_id(
@@ -311,7 +435,29 @@ async def sync_sliding_grid_with_exchange(
                 "sell",
                 suffix=f"r{slot.rung_index}_{bot.order_nonce % 1000}",
             )
+            ord_rec = OrderRecord(
+                client_order_id=coid,
+                exchange_order_id=None,
+                bot_id=bot.bot_id,
+                user_id=bot.user_id,
+                environment=bot.environment,
+                symbol=bot.symbol,
+                product_id=bot.product_id,
+                side=OrderSide.SELL,
+                post_only=post_only,
+                reduce_only=True,
+                limit_price=submit_px,
+                size=slot.size,
+                unfilled_size=slot.size,
+                bid_at_submit=quote.best_bid,
+                ask_at_submit=quote.best_ask,
+                state="pending",
+            )
             try:
+                if not post_only:
+                    _record_crossing_order(bot.bot_id, "sell", bot.center_point_usd, submit_px)
+                # Persist pending OrderRecord BEFORE network call so fast WS user_trades always resolves it
+                await repo.save_order(ord_rec)
                 resp = await adapter.place_order(
                     product_id=bot.product_id,
                     size=slot.size,
@@ -323,9 +469,29 @@ async def sync_sliding_grid_with_exchange(
                 )
                 resp_state = str(resp.get("state", "")).lower()
                 cancel_reason = str(resp.get("cancellation_reason") or "").lower()
-                if resp_state in {"cancelled", "rejected"} and post_only and (
-                    not cancel_reason or "post_only" in cancel_reason or "cross" in cancel_reason or "immediate" in cancel_reason
+                if (
+                    idx == 0
+                    and allow_crossing
+                    and resp_state in {"cancelled", "rejected"}
+                    and post_only
+                    and (
+                        not cancel_reason
+                        or "post_only" in cancel_reason
+                        or "cross" in cancel_reason
+                        or "immediate" in cancel_reason
+                    )
                 ):
+                    retry_ok, retry_reason = _can_place_crossing_order(
+                        bot.bot_id, "sell", bot.center_point_usd, submit_px
+                    )
+                    if not retry_ok:
+                        ord_rec.state = resp_state
+                        await repo.save_order(ord_rec)
+                        bot.last_safeguard_reason = retry_reason
+                        needs_reconcile = True
+                        break
+                    ord_rec.state = resp_state
+                    await repo.save_order(ord_rec)
                     bot.order_nonce += 1
                     coid = build_client_order_id(
                         bot.bot_id,
@@ -333,6 +499,27 @@ async def sync_sliding_grid_with_exchange(
                         "sell",
                         suffix=f"r{slot.rung_index}_{bot.order_nonce % 1000}",
                     )
+                    post_only = False
+                    _record_crossing_order(bot.bot_id, "sell", bot.center_point_usd, submit_px)
+                    ord_rec = OrderRecord(
+                        client_order_id=coid,
+                        exchange_order_id=None,
+                        bot_id=bot.bot_id,
+                        user_id=bot.user_id,
+                        environment=bot.environment,
+                        symbol=bot.symbol,
+                        product_id=bot.product_id,
+                        side=OrderSide.SELL,
+                        post_only=False,
+                        reduce_only=True,
+                        limit_price=submit_px,
+                        size=slot.size,
+                        unfilled_size=slot.size,
+                        bid_at_submit=quote.best_bid,
+                        ask_at_submit=quote.best_ask,
+                        state="pending",
+                    )
+                    await repo.save_order(ord_rec)
                     resp = await adapter.place_order(
                         product_id=bot.product_id,
                         size=slot.size,
@@ -344,6 +531,8 @@ async def sync_sliding_grid_with_exchange(
                     )
                     resp_state = str(resp.get("state", "")).lower()
                 if resp_state in {"cancelled", "rejected"}:
+                    ord_rec.state = resp_state
+                    await repo.save_order(ord_rec)
                     slot.exchange_order_id = None
                     slot.client_order_id = None
                     slot.state = "pending"
@@ -356,32 +545,30 @@ async def sync_sliding_grid_with_exchange(
                 slot.state = "open"
                 placed_sells += 1
 
-                ord_rec = OrderRecord(
-                    client_order_id=coid,
-                    exchange_order_id=ex_oid,
-                    bot_id=bot.bot_id,
-                    user_id=bot.user_id,
-                    environment=bot.environment,
-                    symbol=bot.symbol,
-                    product_id=bot.product_id,
-                    side=OrderSide.SELL,
-                    post_only=post_only,
-                    reduce_only=True,
-                    limit_price=submit_px,
-                    size=slot.size,
-                    unfilled_size=slot.size,
-                    bid_at_submit=quote.best_bid,
-                    ask_at_submit=quote.best_ask,
-                    state="open",
-                )
+                ord_rec.exchange_order_id = ex_oid
+                ord_rec.state = "open"
                 await repo.save_order(ord_rec)
-                if resp.get("immediate_fill") and immediate_fill_cb is not None:
-                    bot.active_sell_orders = desired_sells
+
+                immediate_payload = resp.get("immediate_fill")
+                is_closed_now = _is_full_immediate_fill(resp)
+                if immediate_payload is None and is_closed_now:
+                    immediate_payload = _synthesize_immediate_fill_from_order_resp(
+                        resp, ord_rec, submit_px, post_only
+                    )
+
+                if immediate_payload is not None and immediate_fill_cb is not None:
+                    bot.active_sell_orders = [s for s in desired_sells if s.exchange_order_id or s is slot]
                     sync_primary_order_fields(bot)
-                    if await immediate_fill_cb(resp["immediate_fill"], ord_rec):
+                    if await immediate_fill_cb(immediate_payload, ord_rec):
                         any_fill = True
                         break
-                elif str(resp.get("state", "")).lower() == "closed" or resp.get("unfilled_size") == 0:
+                    if is_closed_now:
+                        any_fill = True
+                        needs_reconcile = True
+                        break
+                elif is_closed_now:
+                    bot.active_sell_orders = [s for s in desired_sells if s.exchange_order_id or s is slot]
+                    sync_primary_order_fields(bot)
                     any_fill = True
                     needs_reconcile = True
                     break
@@ -413,6 +600,7 @@ async def sync_sliding_grid_with_exchange(
             "placed_buys": placed_buys,
             "cancelled_orders": cancelled_orders,
             "any_fill": any_fill,
+            "needs_reconcile": needs_reconcile,
             "funds_exhausted": funds_exhausted_now,
             "external_ro_sell_qty": external_ro_sell_qty,
         }
@@ -516,12 +704,44 @@ async def sync_sliding_grid_with_exchange(
             continue
 
         # Submit exact fixed -Dip% target_px so Buy rungs maintain strict configured Dip % spacing
-        can_cross_buy = idx == 0 and (
-            (quote.best_ask > ZERO and quote.best_ask <= target_px)
-            or (quote.ltp > ZERO and quote.ltp <= target_px)
+        can_cross_buy = (
+            allow_crossing
+            and idx == 0
+            and (
+                (quote.best_ask > ZERO and quote.best_ask <= target_px)
+                or (quote.ltp > ZERO and quote.ltp <= target_px)
+            )
         )
         submit_buy_px = target_px
         submit_post_only = False if can_cross_buy else True
+
+        if not submit_post_only:
+            cross_ok, cross_reason = _can_place_crossing_order(
+                bot.bot_id, "buy", bot.center_point_usd, target_px
+            )
+            if not cross_ok:
+                logger.warning("Runaway crossing buy guard blocked %s: %s", bot.bot_id, cross_reason)
+                bot.last_safeguard_reason = cross_reason
+                needs_reconcile = True
+                try:
+                    await repo.log_event(
+                        SystemEvent(
+                            event_id=f"evt_{uuid4().hex[:10]}",
+                            user_id=bot.user_id,
+                            severity="CRITICAL" if "CIRCUIT_BREAKER" in (cross_reason or "") else "WARN",
+                            category="RUNAWAY_ORDER_GUARD",
+                            bot_id=bot.bot_id,
+                            message=f"{bot.symbol}: {cross_reason}",
+                            details={
+                                "center_point_usd": str(bot.center_point_usd),
+                                "target_price_usd": str(target_px),
+                                "ltp": str(quote.ltp),
+                            },
+                        )
+                    )
+                except Exception:
+                    pass
+                break
 
         req_margin = calc_slot_margin_inr(
             submit_buy_px,
@@ -534,7 +754,7 @@ async def sync_sliding_grid_with_exchange(
         )
 
         async def _submit_buy() -> tuple[bool, bool, bool]:
-            nonlocal placed_buys, any_fill, needs_reconcile, fallback_avail_inr
+            nonlocal placed_buys, any_fill, needs_reconcile, fallback_avail_inr, submit_post_only
             usable_check = compute_usable_inr_budget(bot, fallback_avail_inr)
             if cfg.buy_until_funds_exhausted and usable_check < req_margin:
                 return False, False, True
@@ -546,7 +766,29 @@ async def sync_sliding_grid_with_exchange(
                 "buy",
                 suffix=f"r{slot.rung_index}_{bot.order_nonce % 1000}",
             )
+            ord_rec = OrderRecord(
+                client_order_id=coid,
+                exchange_order_id=None,
+                bot_id=bot.bot_id,
+                user_id=bot.user_id,
+                environment=bot.environment,
+                symbol=bot.symbol,
+                product_id=bot.product_id,
+                side=OrderSide.BUY,
+                post_only=submit_post_only,
+                reduce_only=False,
+                limit_price=submit_buy_px,
+                size=slot.size,
+                unfilled_size=slot.size,
+                bid_at_submit=quote.best_bid,
+                ask_at_submit=quote.best_ask,
+                state="pending",
+            )
             try:
+                if not submit_post_only:
+                    _record_crossing_order(bot.bot_id, "buy", bot.center_point_usd, target_px)
+                # Persist pending OrderRecord BEFORE network call so fast WS user_trades always resolves it
+                await repo.save_order(ord_rec)
                 resp = await adapter.place_order(
                     product_id=bot.product_id,
                     size=slot.size,
@@ -558,9 +800,29 @@ async def sync_sliding_grid_with_exchange(
                 )
                 resp_state = str(resp.get("state", "")).lower()
                 cancel_reason = str(resp.get("cancellation_reason") or "").lower()
-                if resp_state in {"cancelled", "rejected"} and submit_post_only and (
-                    not cancel_reason or "post_only" in cancel_reason or "cross" in cancel_reason or "immediate" in cancel_reason
+                if (
+                    idx == 0
+                    and allow_crossing
+                    and resp_state in {"cancelled", "rejected"}
+                    and submit_post_only
+                    and (
+                        not cancel_reason
+                        or "post_only" in cancel_reason
+                        or "cross" in cancel_reason
+                        or "immediate" in cancel_reason
+                    )
                 ):
+                    retry_ok, retry_reason = _can_place_crossing_order(
+                        bot.bot_id, "buy", bot.center_point_usd, target_px
+                    )
+                    if not retry_ok:
+                        ord_rec.state = resp_state
+                        await repo.save_order(ord_rec)
+                        bot.last_safeguard_reason = retry_reason
+                        needs_reconcile = True
+                        return False, False, False
+                    ord_rec.state = resp_state
+                    await repo.save_order(ord_rec)
                     bot.order_nonce += 1
                     coid = build_client_order_id(
                         bot.bot_id,
@@ -568,6 +830,27 @@ async def sync_sliding_grid_with_exchange(
                         "buy",
                         suffix=f"r{slot.rung_index}_{bot.order_nonce % 1000}",
                     )
+                    submit_post_only = False
+                    _record_crossing_order(bot.bot_id, "buy", bot.center_point_usd, target_px)
+                    ord_rec = OrderRecord(
+                        client_order_id=coid,
+                        exchange_order_id=None,
+                        bot_id=bot.bot_id,
+                        user_id=bot.user_id,
+                        environment=bot.environment,
+                        symbol=bot.symbol,
+                        product_id=bot.product_id,
+                        side=OrderSide.BUY,
+                        post_only=False,
+                        reduce_only=False,
+                        limit_price=target_px,
+                        size=slot.size,
+                        unfilled_size=slot.size,
+                        bid_at_submit=quote.best_bid,
+                        ask_at_submit=quote.best_ask,
+                        state="pending",
+                    )
+                    await repo.save_order(ord_rec)
                     resp = await adapter.place_order(
                         product_id=bot.product_id,
                         size=slot.size,
@@ -579,6 +862,8 @@ async def sync_sliding_grid_with_exchange(
                     )
                     resp_state = str(resp.get("state", "")).lower()
                 if resp_state in {"cancelled", "rejected"}:
+                    ord_rec.state = resp_state
+                    await repo.save_order(ord_rec)
                     slot.exchange_order_id = None
                     slot.client_order_id = None
                     slot.state = "pending"
@@ -593,30 +878,35 @@ async def sync_sliding_grid_with_exchange(
                 placed_buys += 1
                 fallback_avail_inr = max(ZERO, fallback_avail_inr - req_margin)
 
-                ord_rec = OrderRecord(
-                    client_order_id=coid,
-                    exchange_order_id=ex_oid,
-                    bot_id=bot.bot_id,
-                    user_id=bot.user_id,
-                    environment=bot.environment,
-                    symbol=bot.symbol,
-                    product_id=bot.product_id,
-                    side=OrderSide.BUY,
-                    post_only=submit_post_only,
-                    reduce_only=False,
-                    limit_price=actual_px,
-                    size=slot.size,
-                    unfilled_size=slot.size,
-                    bid_at_submit=quote.best_bid,
-                    ask_at_submit=quote.best_ask,
-                    state="open",
-                )
+                ord_rec.exchange_order_id = ex_oid
+                ord_rec.limit_price = actual_px
+                ord_rec.state = "open"
                 await repo.save_order(ord_rec)
-                if resp.get("immediate_fill") and immediate_fill_cb is not None:
-                    if await immediate_fill_cb(resp["immediate_fill"], ord_rec):
+
+                immediate_payload = resp.get("immediate_fill")
+                is_closed_now = _is_full_immediate_fill(resp)
+                if immediate_payload is None and is_closed_now:
+                    immediate_payload = _synthesize_immediate_fill_from_order_resp(
+                        resp, ord_rec, actual_px, submit_post_only
+                    )
+
+                if immediate_payload is not None and immediate_fill_cb is not None:
+                    bot.active_buy_orders = final_buys + [slot] + [
+                        s for s in desired_buys[idx + 1 :] if s.exchange_order_id
+                    ]
+                    sync_primary_order_fields(bot)
+                    if await immediate_fill_cb(immediate_payload, ord_rec):
                         any_fill = True
                         return True, True, False
-                elif resp_state == "closed" or resp.get("unfilled_size") == 0:
+                    if is_closed_now:
+                        any_fill = True
+                        needs_reconcile = True
+                        return True, True, False
+                elif is_closed_now:
+                    bot.active_buy_orders = final_buys + [slot] + [
+                        s for s in desired_buys[idx + 1 :] if s.exchange_order_id
+                    ]
+                    sync_primary_order_fields(bot)
                     any_fill = True
                     needs_reconcile = True
                     return True, True, False
